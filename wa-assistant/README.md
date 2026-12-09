@@ -39,7 +39,29 @@ To learn your style, your past messages with each contact are sent to Anthropic'
 
 ---
 
-## Setup (Windows, step by step)
+## Quick setup (recommended)
+
+You only need to do three things yourself: get two keys, then answer the wizard's questions.
+
+1. **Get an Anthropic API key:** go to <https://console.anthropic.com>, add some credit under **Billing** ($5 lasts a long time), then **API Keys → Create Key**. Copy the key.
+2. **Create a Telegram bot:** in Telegram, open **@BotFather**, send `/newbot`, and pick a name and a username ending in `bot`. Copy the token it gives you.
+3. **Download this project** from GitHub (**Code → Download ZIP**), unzip it, open the `wa-assistant` folder, and **double-click `setup.bat`**.
+
+The wizard will:
+- install Node.js if you don't have it (then asks you to run `setup.bat` again);
+- install everything the assistant needs;
+- ask for your two keys and check that they work;
+- tell you to send `/start` to your bot, and pick up your Telegram ID automatically;
+- ask for your WhatsApp number, so the bot can send you a **pairing code** in Telegram (no QR scanning needed);
+- set the assistant to run in the background and start with Windows.
+
+Then on your phone: **WhatsApp → Settings → Linked Devices → Link a Device → Link with phone number instead**, and type the code from Telegram. When Telegram says **"✅ WhatsApp connected"**, you're done.
+
+Finally, stop your PC from sleeping: **Settings → System → Power → Sleep: Never** when plugged in.
+
+The manual steps below do the same thing by hand, if you prefer that or the wizard fails.
+
+## Manual setup (Windows, step by step)
 
 ### 1. Install Node.js
 
