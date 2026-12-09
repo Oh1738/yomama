@@ -294,3 +294,16 @@ test('usage tracking prices tokens and resets monthly', () => {
   assert.equal(data.usage.calls.draft, 1);
   assert.match(usageSummary({}), /\$0\.00/);
 });
+
+test('everyday drafts use the draft model; Regenerate uses the strong model', async () => {
+  const { a, store } = setup();
+  const { config } = require('../src/config');
+  convo = [{ fromMe: false, time: 2, text: 'yo' }];
+  await a.onIncoming(incoming('151@c.us', 'yo'));
+  await flush();
+  assert.equal(draftCalls[0].model, config.draftModel);
+  assert.equal(config.draftModel, 'claude-haiku-5-5');
+  const d = Object.values(store.data.drafts)[0];
+  await a.onCallback('r', d.id);
+  assert.equal(draftCalls[1].model, config.model);
+});

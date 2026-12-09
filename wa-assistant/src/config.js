@@ -41,7 +41,10 @@ const ownerRaw = str('TELEGRAM_OWNER_ID');
 const config = {
   dataDir: path.join(__dirname, '..', 'data'),
   anthropicKey: str('ANTHROPIC_API_KEY'),
+  // Strong model: style profiles, Regenerate, and backup if the draft model declines.
   model: str('CLAUDE_MODEL', 'claude-sonnet-5-5'),
+  // Cheap model for everyday first drafts.
+  draftModel: str('DRAFT_MODEL', 'claude-haiku-5-5'),
   telegramToken: str('TELEGRAM_BOT_TOKEN'),
   ownerId: ownerRaw ? Number(ownerRaw) : null,
   phoneNumber: str('WHATSAPP_PHONE_NUMBER').replace(/\D/g, ''),

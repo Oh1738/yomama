@@ -21,9 +21,11 @@ const FALLBACK_MODELS = new Set([
   'claude-fable-5-1',
 ]);
 
-async function askJson({ system, user, schema, maxTokens, effort = 'medium', kind = 'call' }) {
+class RefusalError extends Error {}
+
+async function askJson({ system, user, schema, maxTokens, effort = 'medium', kind = 'call', model = config.model }) {
   const params = {
-    model: config.model,
+    model,
     max_tokens: maxTokens,
     system,
     messages: [{ role: 'user', content: user }],
@@ -32,7 +34,7 @@ async function askJson({ system, user, schema, maxTokens, effort = 'medium', kin
       format: { type: 'json_schema', schema },
     },
   };
-  if (FALLBACK_MODELS.has(config.model)) {
+  if (FALLBACK_MODELS.has(model)) {
     params.betas = ['server-side-fallback-2026-07-01'];
     params.fallbacks = 'default';
   }
@@ -40,13 +42,13 @@ async function askJson({ system, user, schema, maxTokens, effort = 'medium', kin
   const response = await client.beta.messages.create(params);
   if (usageRecorder) {
     try {
-      usageRecorder(config.model, response.usage, kind);
+      usageRecorder(model, response.usage, kind);
     } catch {}
   }
 
   if (response.stop_reason === 'refusal') {
     const cat = response.stop_details?.category || 'unspecified';
-    throw new Error(`Claude declined this request (category: ${cat}).`);
+    throw new RefusalError(`Claude declined this request (category: ${cat}).`);
   }
   if (response.stop_reason === 'max_tokens') {
     throw new Error('Claude ran out of output tokens before finishing.');
@@ -190,7 +192,7 @@ function formatConvo(convo, contactName) {
 // this contact (style profile + example messages), which is cached by the
 // API for 5 minutes and then costs ~5% of the normal price to reuse, and a
 // part that changes (the conversation).
-async function draftReplies({ contactName, isNew, isSaved, profile, examples, convo, count, avoid = [], effort = 'low' }) {
+async function draftReplies({ contactName, isNew, isSaved, profile, examples, convo, count, avoid = [], effort = 'low', model = config.model }) {
   const parts = [];
   parts.push(`Contact: "${contactName}"${isSaved ? '' : ' (number NOT saved in the user\'s contacts)'}`);
   if (isNew) {
@@ -222,7 +224,7 @@ async function draftReplies({ contactName, isNew, isSaved, profile, examples, co
     );
   }
 
-  const result = await askJson({
+  const request = {
     system: DRAFT_SYSTEM,
     user: [
       { type: 'text', text: stable, cache_control: { type: 'ephemeral' } },
@@ -232,7 +234,17 @@ async function draftReplies({ contactName, isNew, isSaved, profile, examples, co
     maxTokens: 6000,
     effort,
     kind: 'draft',
-  });
+    model,
+  };
+  let result;
+  try {
+    result = await askJson(request);
+  } catch (err) {
+    // The cheap model has no server-side fallback: if it declines, retry once
+    // on the strong model.
+    if (!(err instanceof RefusalError) || model === config.model) throw err;
+    result = await askJson({ ...request, model: config.model });
+  }
   const options = (result.options || [])
     .filter((o) => o && typeof o.text === 'string' && o.text.trim())
     .slice(0, count)

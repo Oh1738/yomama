@@ -174,6 +174,8 @@ class Assistant {
       // Short everyday replies don't need deep thinking. When you hit
       // Regenerate, the first try missed, so think harder.
       effort: avoid.length ? 'medium' : 'low',
+      // Everyday drafts use the cheap model; Regenerate uses the strong one.
+      model: avoid.length ? config.model : config.draftModel,
     });
 
     return { ...base, isNew, options, noDraft: false };
@@ -394,7 +396,7 @@ class Assistant {
             `Sent in the last hour: ${hour}/${config.maxSendsPerHour}`,
             `Style profiles cached: ${Object.keys(data.profiles).length}`,
             usageSummary(data),
-            `Model: ${escapeHtml(config.model)}`,
+            `Drafts: ${escapeHtml(config.draftModel)} · Regenerate & profiles: ${escapeHtml(config.model)}`,
           ].join('\n'),
         );
       }
