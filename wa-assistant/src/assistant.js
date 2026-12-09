@@ -7,9 +7,13 @@ const { config } = require('./config');
 const wa = require('./whatsapp');
 const { buildStyleProfile, draftReplies } = require('./claude');
 const { sleep, shortId, escapeHtml, rateLimitWait } = require('./util');
+const { usageSummary } = require('./usage');
 
-const EXAMPLES_KEPT = 40; // real past messages kept per contact as style examples
+const EXAMPLES_KEPT = 30; // real past messages kept per contact as style examples
+const EXAMPLES_REFRESH_MS = 7 * 24 * 3600 * 1000; // refresh examples weekly (free: no Claude call)
 const MIN_HISTORY_FOR_OWN_PROFILE = 3;
+// Incoming messages that don't get an automatic draft (you can still ask for one).
+const NO_AUTO_DRAFT = new Set(['[sticker]', '[deleted message]']);
 
 class Assistant {
   constructor({ store, tg, client }) {
@@ -114,7 +118,7 @@ class Assistant {
   }
 
   // Returns a new draft record, or null if there's nothing to answer.
-  async buildDraft(chatId, { avoid = [], existing = null } = {}) {
+  async buildDraft(chatId, { avoid = [], existing = null, force = false } = {}) {
     const chat = await this.client.getChatById(chatId);
     const convo = await wa.getConvo(chat, config.convoContextCount);
 
@@ -134,6 +138,26 @@ class Assistant {
       contact = msg ? await wa.getContactInfo(msg, chat) : { name: chat.name, isSaved: false, number: '' };
     }
 
+    const base = {
+      id: existing?.id || shortId(),
+      chatId,
+      contactName: contact.name,
+      number: contact.number,
+      isSaved: contact.isSaved,
+      incoming: incoming.map((m) => m.text),
+      rejected: avoid,
+      editedText: existing?.editedText || null,
+      status: 'pending',
+      tgMessageId: existing?.tgMessageId || null,
+      previewMsgId: existing?.previewMsgId || null,
+      createdAt: existing?.createdAt || Date.now(),
+    };
+
+    // Only stickers / deleted messages: don't spend a Claude call unless asked.
+    if (!force && incoming.every((m) => NO_AUTO_DRAFT.has(m.text))) {
+      return { ...base, isNew: false, options: [], noDraft: true };
+    }
+
     const style = await this.getStyle(chat, chatId, contact.name);
     const isNew = style.isGlobal;
     const count = isNew || !contact.isSaved ? 3 : 1;
@@ -147,24 +171,12 @@ class Assistant {
       convo,
       count,
       avoid,
+      // Short everyday replies don't need deep thinking. When you hit
+      // Regenerate, the first try missed, so think harder.
+      effort: avoid.length ? 'medium' : 'low',
     });
 
-    return {
-      id: existing?.id || shortId(),
-      chatId,
-      contactName: contact.name,
-      number: contact.number,
-      isSaved: contact.isSaved,
-      isNew,
-      incoming: incoming.map((m) => m.text),
-      options,
-      rejected: avoid,
-      editedText: existing?.editedText || null,
-      status: 'pending',
-      tgMessageId: existing?.tgMessageId || null,
-      previewMsgId: existing?.previewMsgId || null,
-      createdAt: existing?.createdAt || Date.now(),
-    };
+    return { ...base, isNew, options, noDraft: false };
   }
 
   // Per-contact style profile, cached. Falls back to a general profile
@@ -173,6 +185,18 @@ class Assistant {
     const now = Date.now();
     const cached = this.store.data.profiles[chatId];
     if (cached && now - cached.builtAt < config.profileMaxAgeMs) {
+      // The profile (how you text them) changes slowly; your latest real
+      // messages are refreshed weekly for free, without a Claude call.
+      if (now - (cached.examplesAt || cached.builtAt) > EXAMPLES_REFRESH_MS) {
+        try {
+          const recent = await wa.getMyHistory(chat, EXAMPLES_KEPT);
+          if (recent.length) cached.examples = recent.slice(-EXAMPLES_KEPT);
+          cached.examplesAt = now;
+          this.store.save();
+        } catch (err) {
+          console.warn(`[assistant] could not refresh examples: ${err.message}`);
+        }
+      }
       return { profile: cached.profile, examples: cached.examples, isGlobal: false };
     }
 
@@ -181,7 +205,7 @@ class Assistant {
       console.log(`[assistant] building style profile for ${name} from ${mine.length} messages`);
       const profile = await buildStyleProfile({ contactName: name, myMessages: mine, isGlobal: false });
       const examples = mine.slice(-EXAMPLES_KEPT);
-      this.store.data.profiles[chatId] = { name, profile, examples, sampleCount: mine.length, builtAt: now };
+      this.store.data.profiles[chatId] = { name, profile, examples, sampleCount: mine.length, builtAt: now, examplesAt: now };
       this.store.save();
       return { profile, examples, isGlobal: false };
     }
@@ -221,6 +245,8 @@ class Assistant {
       case 'e':
         return this.startEdit(d);
       case 'r':
+        return this.regenerate(d);
+      case 'd':
         return this.regenerate(d);
       case 'k':
         return this.finish(d, 'skipped', 'Skipped');
@@ -300,7 +326,7 @@ class Assistant {
     await this.tg.showDraft(d);
     try {
       const avoid = [...(d.rejected || []), ...d.options.map((o) => o.text)].slice(-9);
-      const fresh = await this.buildDraft(d.chatId, { avoid, existing: d });
+      const fresh = await this.buildDraft(d.chatId, { avoid, existing: d, force: true });
       if (d.status !== 'regenerating') {
         // They sent more messages, or you replied from your phone, while this was
         // being written. Keep that state; don't revive the draft.
@@ -367,6 +393,7 @@ class Assistant {
             `Pending drafts: ${pending}`,
             `Sent in the last hour: ${hour}/${config.maxSendsPerHour}`,
             `Style profiles cached: ${Object.keys(data.profiles).length}`,
+            usageSummary(data),
             `Model: ${escapeHtml(config.model)}`,
           ].join('\n'),
         );

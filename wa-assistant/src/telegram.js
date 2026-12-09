@@ -22,7 +22,10 @@ function renderCard(d) {
   const incoming = d.incoming.slice(-5).map((t) => escapeHtml(truncate(t, 300)));
   lines.push(`<blockquote>${incoming.join('\n')}</blockquote>`);
 
-  if (d.status === 'sent') {
+  if (d.noDraft && d.status !== 'sent') {
+    lines.push('<i>No draft written for a sticker / deleted message (saves a Claude call).</i>');
+    if (STATUS_FOOTER[d.status]) lines.push(STATUS_FOOTER[d.status]);
+  } else if (d.status === 'sent') {
     lines.push(`✅ <b>Sent:</b>\n${escapeHtml(d.sentText)}`);
   } else {
     d.options.forEach((o, i) => {
@@ -38,7 +41,16 @@ function renderCard(d) {
   if (text.length > 4000) text = `${text.slice(0, 3990)}…`;
 
   const buttons = [];
-  if (d.status === 'pending' || d.status === 'error') {
+  if ((d.status === 'pending' || d.status === 'error') && d.noDraft) {
+    buttons.push([
+      { text: '✍️ Write a draft', callback_data: `d:${d.id}` },
+      { text: '✏️ Write my own', callback_data: `e:${d.id}` },
+    ]);
+    buttons.push([
+      { text: '⏭ Skip', callback_data: `k:${d.id}` },
+      { text: '🔕 Mute', callback_data: `m:${d.id}` },
+    ]);
+  } else if (d.status === 'pending' || d.status === 'error') {
     if (d.options.length > 1) {
       buttons.push(d.options.map((_, i) => ({ text: `✅ Send ${i + 1}`, callback_data: `s:${d.id}:${i}` })));
       buttons.push([
@@ -193,9 +205,9 @@ class TelegramUI {
     const copyable = d.options
       .map((o, i) => `${d.options.length > 1 ? `${i + 1}. ` : ''}<code>${escapeHtml(o.text)}</code>`)
       .join('\n\n');
+    const intro = `✏️ Reply to this message with the text to send to <b>${escapeHtml(d.contactName)}</b>.`;
     const sent = await this.send(
-      `✏️ Reply to this message with the text to send to <b>${escapeHtml(d.contactName)}</b>.\n` +
-        `Tap a draft below to copy it, then change it:\n\n${copyable}`,
+      d.options.length ? `${intro}\nTap a draft below to copy it, then change it:\n\n${copyable}` : intro,
       { reply_markup: { force_reply: true, input_field_placeholder: 'Your reply…' } },
     );
     return sent.message_id;

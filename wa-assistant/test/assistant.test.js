@@ -21,7 +21,10 @@ const fakeWa = {
   isOneToOne: (id) => id.endsWith('@c.us') || id.endsWith('@lid'),
   simplify: (m) => (m.body ? { fromMe: m.fromMe, time: m.timestamp, text: m.body } : null),
   getConvo: async () => convo,
-  getMyHistory: async () => myHistory,
+  getMyHistory: async (_chat, n) => {
+    historyCalls.push(n);
+    return myHistory;
+  },
   getGlobalSamples: async () => [{ text: 'yo', time: 1 }],
   getContactInfo: async () => ({ name: 'Dana', isSaved: true, number: '972500000000' }),
   humanSend: async (_client, chatId, text) => {
@@ -29,8 +32,13 @@ const fakeWa = {
   },
 };
 let draftCalls = [];
+let profileCalls = 0;
+const historyCalls = [];
 const fakeClaude = {
-  buildStyleProfile: async () => ({ summary: 'casual' }),
+  buildStyleProfile: async () => {
+    profileCalls++;
+    return { summary: 'casual' };
+  },
   draftReplies: async (args) => {
     draftCalls.push(args);
     return Array.from({ length: args.count }, (_, i) => ({ text: `draft ${i + 1}`, note: '' }));
@@ -44,6 +52,7 @@ const { Assistant } = require('../src/assistant');
 const { Store } = require('../src/store');
 const { rateLimitWait, typingDelayMs } = require('../src/util');
 const { renderCard } = require('../src/telegram');
+const { recordUsage, usageSummary } = require('../src/usage');
 
 function fakeTg() {
   return {
@@ -225,4 +234,63 @@ test('card escapes HTML and hides buttons once sent', () => {
     incoming: ['hi'], options: [{ text: 'a', note: '' }], status: 'sent', sentText: 'a',
   });
   assert.equal(sentCard.reply_markup.inline_keyboard.length, 0);
+});
+
+test('stickers get no automatic draft; "Write a draft" makes one', async () => {
+  const { a, store } = setup();
+  convo = [{ fromMe: false, time: 2, text: '[sticker]' }];
+  await a.onIncoming(incoming('121@c.us', 'x'));
+  await flush();
+  const d = Object.values(store.data.drafts)[0];
+  assert.equal(d.noDraft, true);
+  assert.equal(draftCalls.length, 0, 'no Claude call for a sticker');
+  const card = renderCard(d);
+  assert.match(JSON.stringify(card.reply_markup), /d:/);
+  await a.onCallback('d', d.id);
+  assert.equal(draftCalls.length, 1);
+  assert.equal(d.options.length, 1);
+  assert.equal(d.noDraft, false);
+  assert.equal(sent.length, 0);
+});
+
+test('drafts use low effort; Regenerate uses medium', async () => {
+  const { a, store } = setup();
+  convo = [{ fromMe: false, time: 2, text: 'yo' }];
+  await a.onIncoming(incoming('131@c.us', 'yo'));
+  await flush();
+  assert.equal(draftCalls[0].effort, 'low');
+  const d = Object.values(store.data.drafts)[0];
+  await a.onCallback('r', d.id);
+  assert.equal(draftCalls[1].effort, 'medium');
+});
+
+test('profile is cached; examples refresh weekly without a new profile', async () => {
+  const { a, store } = setup();
+  profileCalls = 0;
+  myHistory = Array.from({ length: 10 }, (_, i) => ({ text: `m${i}`, time: i }));
+  convo = [{ fromMe: false, time: 2, text: 'yo' }];
+  await a.onIncoming(incoming('141@c.us', 'yo'));
+  await flush();
+  assert.equal(profileCalls, 1);
+  await a.onIncoming(incoming('141@c.us', 'again'));
+  await flush();
+  assert.equal(profileCalls, 1, 'second draft reuses the cached profile');
+  const p = store.data.profiles['141@c.us'];
+  p.examplesAt = Date.now() - 8 * 24 * 3600 * 1000;
+  myHistory = [{ text: 'fresh', time: 99 }];
+  await a.onIncoming(incoming('141@c.us', 'third'));
+  await flush();
+  assert.equal(profileCalls, 1, 'weekly refresh does not call Claude');
+  assert.deepEqual(p.examples.map((e) => e.text), ['fresh']);
+});
+
+test('usage tracking prices tokens and resets monthly', () => {
+  const data = {};
+  const dec = new Date('2026-12-15T00:00:00Z');
+  recordUsage(data, 'claude-sonnet-5-5', { input_tokens: 1_000_000, output_tokens: 100_000, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 0 }, 'draft', dec);
+  assert.ok(Math.abs(data.usage.costUsd - (2 + 1 + 0.1)) < 1e-9);
+  recordUsage(data, 'claude-sonnet-5-5', { input_tokens: 10, output_tokens: 10 }, 'draft', new Date('2027-01-02T00:00:00Z'));
+  assert.equal(data.usage.month, '2027-01');
+  assert.equal(data.usage.calls.draft, 1);
+  assert.match(usageSummary({}), /\$0\.00/);
 });

@@ -8,6 +8,8 @@ const { Store } = require('./store');
 const { TelegramUI } = require('./telegram');
 const { Assistant } = require('./assistant');
 const wa = require('./whatsapp');
+const { setUsageRecorder } = require('./claude');
+const { recordUsage } = require('./usage');
 
 async function main() {
   validate();
@@ -24,6 +26,10 @@ async function main() {
   const store = new Store(config.dataDir);
   const client = wa.createClient();
   const assistant = new Assistant({ store, tg, client });
+  setUsageRecorder((model, usage, kind) => {
+    recordUsage(store.data, model, usage, kind);
+    store.save();
+  });
   tg.listen({
     onCallback: (a, id, arg) => assistant.onCallback(a, id, arg),
     onText: (text, replyTo) => assistant.onText(text, replyTo),

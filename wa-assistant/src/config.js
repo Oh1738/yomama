@@ -48,7 +48,7 @@ const config = {
   debounceMs: num('DEBOUNCE_SECONDS', 25) * 1000,
   maxSendsPerHour: num('MAX_SENDS_PER_HOUR', 30),
   minGapMs: num('MIN_SECONDS_BETWEEN_SENDS', 8) * 1000,
-  profileMaxAgeMs: num('PROFILE_MAX_AGE_DAYS', 7) * 24 * 3600 * 1000,
+  profileMaxAgeMs: num('PROFILE_REBUILD_DAYS', 60) * 24 * 3600 * 1000,
   myHistoryCount: num('MY_HISTORY_COUNT', 200),
   convoContextCount: num('CONVO_CONTEXT_COUNT', 20),
   browserPath: findBrowser(),

@@ -8,7 +8,7 @@ When someone messages you on WhatsApp, this assistant writes a reply in **your**
 
 1. A contact messages you in a 1:1 chat. Groups, status updates, channels and your own messages are ignored.
 2. It waits 25 seconds, so if they send several messages in a row you get one draft that answers all of them.
-3. It reads your last ~200 sent messages to that contact and builds a **style profile**: your length, slang, Hebrew/English mix, emoji and formality. The profile is cached in `data/store.json` and rebuilt weekly.
+3. It reads your last ~200 sent messages to that contact and builds a **style profile**: your length, slang, Hebrew/English mix, emoji and formality. The profile is cached in `data/store.json` and rebuilt every 60 days. Your most recent real messages, which it also uses as examples, are refreshed weekly without a Claude call.
 4. Claude drafts a reply using that profile, your real past messages, and the last 20 messages of the conversation.
 5. **New conversation or unsaved number:** you get **3 different options**. These use a general style profile built from your recent chats.
 6. The draft arrives in Telegram with buttons:
@@ -204,7 +204,7 @@ pm2 stop wa-assistant
 
 | Command | What it does |
 |---|---|
-| `/status` | Connection status, pending drafts, sends this hour |
+| `/status` | Connection status, pending drafts, sends this hour, and Claude spending this month |
 | `/pause` | Stop drafting, for example while you're on your phone anyway |
 | `/resume` | Start drafting again |
 | `/muted` | List muted contacts |
@@ -219,12 +219,19 @@ pm2 stop wa-assistant
 | `DEBOUNCE_SECONDS` | `25` | Wait after their last message before drafting |
 | `MAX_SENDS_PER_HOUR` | `30` | Safety cap |
 | `MIN_SECONDS_BETWEEN_SENDS` | `8` | Safety gap between sends |
-| `PROFILE_MAX_AGE_DAYS` | `7` | How often style profiles are rebuilt |
+| `PROFILE_REBUILD_DAYS` | `60` | How often style profiles are rebuilt with Claude |
 | `MY_HISTORY_COUNT` | `200` | How many of your messages to learn from per contact |
 | `CONVO_CONTEXT_COUNT` | `20` | Conversation messages given to Claude |
 | `CHROME_PATH` | auto | Path to Chrome or Edge, if auto-detect fails |
 
-**Cost:** each draft is one Claude call. Building a profile is one more call per contact per week. With Sonnet, normal personal use is usually a few dollars a month. You can track spending in the Anthropic console.
+**Cost:** `/status` shows what you've actually spent this month, calculated from Claude's token counts. Expect very roughly $2–7 a month at about 10–30 conversations a day. What keeps it low:
+- Everyday drafts use low "thinking" effort. **Regenerate** thinks harder, since the first try missed.
+- Your style profile and example messages are cached by the API for 5 minutes, so follow-up drafts in a back-and-forth conversation cost roughly 30% less.
+- Style profiles are rebuilt every 60 days instead of weekly; your example messages still refresh weekly at no cost.
+- Stickers and deleted messages don't get an automatic draft. Tap **✍️ Write a draft** if you want one.
+- Very long messages are cut to 600 characters before they're sent to Claude.
+
+To spend less: mute contacts you never want drafts for, and use `/pause` while you're on your phone. Set a monthly spending limit in the Claude Console (**Settings → Limits**) as a safety net.
 
 ## Troubleshooting
 
