@@ -1,6 +1,6 @@
 // Telegram side: the bot that shows drafts and the buttons you tap.
 // Only TELEGRAM_OWNER_ID can use it; everyone else is ignored.
-const TelegramBot = require('node-telegram-bot-api');
+const { TelegramClient } = require('./tgclient');
 const { config } = require('./config');
 const { escapeHtml, truncate } = require('./util');
 
@@ -82,8 +82,15 @@ function renderEditPreview(d) {
 
 class TelegramUI {
   constructor() {
-    this.bot = new TelegramBot(config.telegramToken, { polling: true });
-    this.bot.on('polling_error', (err) => console.error(`[tg] polling error: ${err.code || ''} ${err.message}`));
+    this.bot = new TelegramClient(config.telegramToken);
+    this.bot.on('polling_error', (err) => {
+      if (err.code === 409) {
+        console.error('[tg] Another copy of this bot is running. Close it (pm2 stop / other windows).');
+      } else {
+        console.error(`[tg] polling error: ${err.message}`);
+      }
+    });
+    this.bot.startPolling();
   }
 
   isOwner(from) {

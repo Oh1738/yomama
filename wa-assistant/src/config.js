@@ -63,6 +63,11 @@ function validate() {
       `Missing in .env: ${missing.join(', ')}. Copy .env.example to .env and fill it in (see README.md).`,
     );
   }
+  if (process.platform === 'win32' && !config.browserPath) {
+    throw new Error(
+      'Could not find Chrome or Microsoft Edge. Install Chrome (google.com/chrome), or set CHROME_PATH in .env to your browser\'s .exe.',
+    );
+  }
   if (ownerRaw && !Number.isInteger(config.ownerId)) {
     throw new Error('TELEGRAM_OWNER_ID must be your numeric Telegram user ID.');
   }

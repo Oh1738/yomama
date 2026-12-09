@@ -90,7 +90,7 @@ cd C:\wa-assistant-repo\wa-assistant
 npm install
 ```
 
-This takes a few minutes. It also downloads a copy of Chromium.
+This takes a minute or two. It doesn't download a browser: the assistant uses the Chrome or Edge already on your PC.
 
 ### 4. Get an Anthropic API key
 
@@ -231,8 +231,17 @@ pm2 stop wa-assistant
 - **No drafts arrive:** run `/status`. Check that WhatsApp shows 🟢 and drafting isn't paused. Then check `pm2 logs wa-assistant`.
 - **"WhatsApp disconnected" / LOGOUT:** you removed the linked device from your phone, or WhatsApp logged it out. Delete the `data\wwebjs_auth` folder, run `npm start`, and link again.
 - **Stuck on start, or errors about the WhatsApp Web version:** WhatsApp updates its web app often. Run `npm install whatsapp-web.js@latest`, delete `data\wwebjs_cache`, and restart.
-- **Chrome errors:** set `CHROME_PATH` in `.env`, for example `CHROME_PATH=C:\Program Files\Google\Chrome\Application\chrome.exe`.
+- **"Could not find Chrome or Microsoft Edge":** install Chrome from google.com/chrome, or set `CHROME_PATH` in `.env`, for example `CHROME_PATH=C:\Program Files\Google\Chrome\Application\chrome.exe`.
 - **Bot doesn't respond to you:** check `TELEGRAM_OWNER_ID` matches the ID the bot gave you, then restart.
+
+## Security notes
+
+`npm audit` reports 5 "high" findings. They all trace to a single package, `extract-zip`, used by Puppeteer to unpack its own Chromium download. No fixed version of it exists yet. That code never runs here, because `.puppeteerrc.cjs` turns the Chromium download off and the assistant uses your installed Chrome or Edge. Don't run `npm audit fix --force`: it downgrades whatsapp-web.js to an older release.
+
+The other findings are fixed:
+- Telegram is reached directly with Node's built-in `fetch` (`src/tgclient.js`), with no third-party library.
+- `.npmrc` skips whatsapp-web.js's optional cloud-backup packages, which this assistant doesn't use.
+- `overrides` in `package.json` pins patched versions of `basic-ftp` and `zod`.
 
 ## Files
 
@@ -242,6 +251,7 @@ src/assistant.js  decides when to draft; handles your button taps (the only send
 src/whatsapp.js   WhatsApp client, history reading, human-paced sending
 src/claude.js     style profiles and drafts (Claude API)
 src/telegram.js   Telegram bot, draft cards and buttons
+src/tgclient.js   minimal Telegram API client (built-in fetch)
 src/store.js      saves profiles, drafts and settings to data/store.json
 test/             safety tests: npm test
 ```
