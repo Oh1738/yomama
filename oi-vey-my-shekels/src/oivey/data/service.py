@@ -13,9 +13,11 @@ import logging
 from pydantic import BaseModel
 
 from oivey.data.providers.base import (
+    CompanyEvent,
     Financials,
     FundamentalValue,
     NoDataError,
+    PartialDataError,
     PriceBar,
     PriceProvider,
     ProviderError,
@@ -34,6 +36,8 @@ LIVE_TTL = dt.timedelta(minutes=15)
 QUOTE_TTL = dt.timedelta(seconds=60)
 FUNDAMENTALS_TTL = dt.timedelta(days=1)
 FINANCIALS_TTL = dt.timedelta(days=1)
+COMPANY_EVENTS_TTL = dt.timedelta(days=3)
+PARTIAL_RETRY = dt.timedelta(hours=1)
 # If a re-fetched cached day moved more than this, history was re-adjusted (split/dividend).
 ADJUST_TOLERANCE = 0.0005
 
@@ -70,12 +74,16 @@ class MarketData:
         store: Store,
         history_provider: PriceProvider,
         quote_providers: list[PriceProvider] | None = None,
+        news_search=None,
     ) -> None:
         self.store = store
         self.history_provider = history_provider
         # Tried in order; first that supports the ticker and succeeds wins.
         self.quote_providers = quote_providers or [history_provider]
         self._quote_cache: dict[str, Quote] = {}
+        self._names: dict[str, str | None] = {}
+        # Historical news (GDELT); None = not available, callers just skip it.
+        self.news_search = news_search
 
     # ---------------------------------------------------------------- history
     def get_history(
@@ -260,6 +268,46 @@ class MarketData:
             return []
         return getter(normalize_ticker(ticker))
 
+    def get_company_events(self, ticker: str, now: dt.datetime | None = None) -> list[CompanyEvent]:
+        """Past earnings / splits / dividends, cached in the events table for a few days.
+        A provider without this ability -> []. A failed refresh falls back to the old cache."""
+        ticker = normalize_ticker(ticker)
+        now = now or utcnow()
+        getter = getattr(self.history_provider, "get_company_events", None)
+        if getter is None:
+            return []
+        mark = f"company_events:{ticker}"
+        last = self.store.get_mark(mark)
+        if last is not None and now - last < COMPANY_EVENTS_TTL:
+            return self.store.get_company_events(ticker)
+        try:
+            fresh = getter(ticker)
+        except PartialDataError as exc:
+            # Keep what came back, but try again in an hour instead of in a few days.
+            log.warning("%s", exc)
+            fresh = list(exc.data)
+            got = {e.kind for e in fresh}
+            # a part that failed now (e.g. earnings) keeps its older cached rows
+            fresh += [e for e in self.store.get_company_events(ticker) if e.kind not in got]
+            self.store.replace_company_events(ticker, fresh)
+            self.store.set_mark(mark, now - COMPANY_EVENTS_TTL + PARTIAL_RETRY)
+            return self.store.get_company_events(ticker)
+        except ProviderError:
+            if last is not None:
+                log.warning("company events refresh failed for %s; using cache from %s", ticker, last)
+                return self.store.get_company_events(ticker)
+            raise
+        self.store.replace_company_events(ticker, fresh)
+        self.store.set_mark(mark, now)
+        return self.store.get_company_events(ticker)
+
+    def get_company_name(self, ticker: str) -> str | None:
+        ticker = normalize_ticker(ticker)
+        if ticker not in self._names:
+            getter = getattr(self.history_provider, "get_company_name", None)
+            self._names[ticker] = getter(ticker) if getter else None
+        return self._names[ticker]
+
     # -------------------------------------------------------------------- fx
     def get_fx_rate(
         self, base: str, quote: str, on: dt.date | None = None, now: dt.datetime | None = None
@@ -284,6 +332,7 @@ def build_market_data(settings=None) -> MarketData:
     """Wire up the real providers from .env settings."""
     from oivey.config import load_settings
     from oivey.data.providers.finnhub import FinnhubProvider
+    from oivey.data.providers.gdelt import GdeltClient
     from oivey.data.providers.yahoo import YahooProvider
 
     settings = settings or load_settings()
@@ -292,4 +341,4 @@ def build_market_data(settings=None) -> MarketData:
     if settings.finnhub_api_key:
         quote_providers.append(FinnhubProvider(settings.finnhub_api_key))
     quote_providers.append(yahoo)
-    return MarketData(Store(settings.db_path), yahoo, quote_providers)
+    return MarketData(Store(settings.db_path), yahoo, quote_providers, news_search=GdeltClient())

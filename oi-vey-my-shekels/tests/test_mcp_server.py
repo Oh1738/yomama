@@ -54,13 +54,13 @@ def test_tool_list_meets_hard_rules():
             return (await c.list_tools()).tools
     tools = run(go())
     names = {t.name for t in tools}
-    assert len(tools) == 12 and all(n.startswith("oivey_") for n in names)
+    assert len(tools) == 13 and all(n.startswith("oivey_") for n in names)
     # Hard rule 1: nothing that could place an order
     assert not any(w in n for n in names for w in ("order", "buy", "execute", "place"))
     writers = {t.name for t in tools if not t.annotations.read_only_hint}
     assert writers == {"oivey_create_pick", "oivey_log_decision", "oivey_log_trade", "oivey_watchlist", "oivey_settings"}
     assert all(t.annotations.destructive_hint is False for t in tools)
-    for n in ("oivey_get_quote", "oivey_analyze_stock", "oivey_create_pick"):
+    for n in ("oivey_get_quote", "oivey_analyze_stock", "oivey_create_pick", "oivey_explain_move"):
         desc = next(t.description for t in tools if t.name == n)
         assert "Not financial advice" in desc
 
@@ -148,3 +148,16 @@ def test_settings_and_alerts_tools():
     assert "TEVA.TA set at 110 ILS" in text(stop) and "never sells" in text(stop)
     assert bad.is_error and "between 0.5 and 50" in text(bad)
     assert "No alerts yet" in text(alerts) and "Markets now:" in text(alerts)
+
+
+def test_explain_move_tool_validates_dates():
+    srv = create_server(make_md)
+    bad, future, ok = run(session(srv, [
+        ("oivey_explain_move", {"ticker": "AAPL", "date": "2026-02-30"}),
+        ("oivey_explain_move", {"ticker": "AAPL", "date": "2099-01-01"}),
+        ("oivey_explain_move", {"ticker": "AAPL", "date": "2025-06-02", "response_format": "json"}),
+    ]))
+    assert bad.is_error and "not a real date" in text(bad)
+    assert future.is_error and "future" in text(future)
+    data = json.loads(text(ok))
+    assert data["ticker"] == "AAPL" and data["benchmark"] == "^GSPC" and len(data["moves"]) == 1

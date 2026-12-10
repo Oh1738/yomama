@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
 
-from oivey.data.providers.base import Financials, FundamentalValue, PriceBar
+from oivey.data.providers.base import CompanyEvent, Financials, FundamentalValue, PriceBar
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS prices (
@@ -196,6 +196,7 @@ class Store:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         # One alert per situation: the watcher runs every 5 minutes and must not repeat itself.
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS alerts_dedupe ON alerts(dedupe_key)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS events_lookup ON events(scope, ticker, date)")
 
     def close(self) -> None:
         self.conn.close()
@@ -365,4 +366,43 @@ class Store:
             self.conn.execute(
                 "INSERT INTO watcher_marks (key, at) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET at=excluded.at",
                 (key, _iso(now)),
+            )
+
+    def get_mark(self, key: str) -> dt.datetime | None:
+        r = self.conn.execute("SELECT at FROM watcher_marks WHERE key=?", (key,)).fetchone()
+        return _parse_ts(r[0]) if r else None
+
+    # ------------------------------------------------------------------ events
+    def replace_company_events(self, ticker: str, events: Iterable[CompanyEvent]) -> None:
+        """Company events are re-fetched whole, so replace them in one transaction.
+        source column holds 'yahoo:earnings_dates@<fetched_at>' so the timestamp survives."""
+        with self.conn:
+            self.conn.execute("DELETE FROM events WHERE scope='company' AND ticker=?", (ticker,))
+            self.conn.executemany(
+                "INSERT INTO events (date, title, category, scope, ticker, source) VALUES (?,?,?,?,?,?)",
+                [(e.date.isoformat(), e.title, e.kind, "company", ticker, f"{e.source}@{_iso(e.fetched_at)}")
+                 for e in events],
+            )
+
+    def get_company_events(self, ticker: str) -> list[CompanyEvent]:
+        out = []
+        for r in self.conn.execute(
+            "SELECT date, title, category, source FROM events WHERE scope='company' AND ticker=? ORDER BY date",
+            (ticker,),
+        ):
+            src, _, fetched = (r["source"] or "").partition("@")
+            out.append(CompanyEvent(
+                ticker=ticker, date=dt.date.fromisoformat(r["date"]), kind=r["category"] or "",
+                title=r["title"], source=src or "unknown",
+                fetched_at=_parse_ts(fetched) if fetched else dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc),
+            ))
+        return out
+
+    def replace_world_events(self, rows: Iterable[tuple[dt.date, str, str, str]]) -> None:
+        """(date, title, category, source) from data/events.yaml - the file is the truth."""
+        with self.conn:
+            self.conn.execute("DELETE FROM events WHERE scope='world'")
+            self.conn.executemany(
+                "INSERT INTO events (date, title, category, scope, ticker, source) VALUES (?,?,?,'world',NULL,?)",
+                [(d.isoformat(), t, c, s) for d, t, c, s in rows],
             )

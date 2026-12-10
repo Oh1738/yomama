@@ -89,7 +89,8 @@ Tools (all names start with `oivey_`):
 | tool | what it does | writes? |
 |---|---|---|
 | `oivey_get_quote` | delayed price + source/time | no |
-| `oivey_analyze_stock` | 10 cards + red flags + vs index; says if it may be a pick | saves score history only |
+| `oivey_analyze_stock` | 10 cards + red flags + crisis report card + vs index; says if it may be a pick | saves score history only |
+| `oivey_explain_move` | a day's move vs the index + what happened at the same time (earnings, market, world events, news) | no |
 | `oivey_compare_vs_benchmark` | 1m–5y vs TA-125 / S&P 500 | no |
 | `oivey_list_strategies` | cards, rules, evidence links, when they fail | no |
 | `oivey_list_picks` | approval cards (open/approved/rejected/...) | no |
@@ -168,6 +169,52 @@ Change settings from Claude (*"set my move alert to 4%"*, *"stop-loss on TEVA.TA
   Instead the watcher only checks a market once its index (TA-125 / S&P 500) has a bar for
   today. On a holiday it stays quiet, and it's also quiet for the first few minutes of each session.
 - Only TASE (`.TA`) and US stocks are watched.
+
+## Step 5 — events + crisis report card
+
+**Simple version:** the app now spots days when a stock moved way more than the market,
+and lists what *happened at the same time* (earnings, the whole market falling, a war, an
+election...). It also grades how each stock behaved in every big crash since 2007.
+
+Ask Claude things like:
+- "Why did TEVA.TA jump on 2026-07-29?" → `oivey_explain_move`
+- "What were LUMI.TA's weirdest moves this year?" → `oivey_explain_move` with no date
+- "How did ESLT.TA do in crises?" → the crisis card is part of `oivey_analyze_stock`
+
+**Detailed version:**
+- **Abnormal move** = stock return − index return (TA-125 for `.TA`, S&P 500 otherwise).
+  A day is *unusual* when it's ≥ 3× the stock's normal daily swing (its standard deviation
+  over the previous ~250 trading days). A week is checked too (swing × √days), so a slow
+  slide with no single big day still shows up.
+- **What overlapped**, in this order:
+  1. company events from Yahoo: earnings (EPS vs estimate, surprise %), splits, dividends.
+     Yahoo's earnings history for some TASE lines is stale (TEVA.TA stops in 2013), so for a
+     `.TA` stock with no recent earnings the app uses the same company's US listing, but only
+     if the names match.
+  2. the whole market moving (index ≥ 2× its own normal swing)
+  3. world events from `data/events.yaml`: within 3 days, or a crisis window the move falls in
+  4. news headlines from [GDELT](https://www.gdeltproject.org/) (free, worldwide, any language).
+     Only the last ~12 months, max 1 request per 5 s, so a request can take ~15 s.
+     If GDELT is busy the rest still works.
+- Everything is labeled **"happened at the same time"**. It's an overlap, not proof of cause.
+- **Crisis report card**: for each crisis window in `data/events.yaml` that applies to
+  the stock's market (2008, 2011, 2015-16, Q4 2018, COVID, 2022 hikes, plus Oct 7 2023 and
+  the June 2025 Israel-Iran war for TASE, and the April 2025 tariff shock):
+  - drop from the pre-crisis high (highest close in the 2 weeks before) to the low, vs the index's drop
+  - time to get back to that high
+  - verdict: *held up* (fell < 5%), *came back stronger* (recovered and beat the index from the
+    crisis start to 1 year after its low), *recovered, lagged the index*, *not recovered yet*,
+    *stayed broken* (not back 2 years after the low)
+  - score per crisis 0-100 = up to 50 for falling less than the index + up to 50 for the outcome
+- **Overall score** = 85% strategy cards + 15% crisis card (only when ≥ 2 crises could be
+  measured). The watcher only compares scores made the same way, so this change can't
+  fire a fake "score dropped" alert.
+- First analysis of a stock downloads prices back to 2007 (cached after that).
+- **Edit `data/events.yaml` freely.** Every event needs a `source` link. Add a `crisis:` block
+  to make it a crisis-card row. Point `OIVEY_EVENTS_FILE` at another file if you keep your own.
+- For the dashboard (step 7): `oivey.analysis.explain.chart_data(md, "TEVA.TA")` returns
+  prices, the index rebased to the stock, abnormal moves with their overlaps, event markers
+  and crisis bands.
 
 ## Tests (offline)
 

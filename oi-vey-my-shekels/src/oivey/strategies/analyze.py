@@ -9,6 +9,8 @@ import json
 from pydantic import BaseModel, Field
 
 from oivey.analysis.benchmark import BenchmarkComparison, compare
+from oivey.analysis.crisis import CrisisCard, load_crisis_card
+from oivey.analysis.events import EventsFileError
 from oivey.analysis.metrics import Metric, compute_metrics
 from oivey.analysis.red_flags import RedFlagReport, scan
 from oivey.analysis.snapshot import StockSnapshot, load_snapshot
@@ -22,6 +24,11 @@ DISCLAIMER = "Research/discipline tool, not financial advice. Free data can be d
 
 # Peer-reviewed + replicated evidence counts fully; author records / practitioner backtests less.
 EVIDENCE_WEIGHT = {"strong": 1.0, "moderate": 0.6}
+# Overall = 85% strategy cards + 15% crisis report card (when >= 2 crises could be measured).
+CRISIS_WEIGHT = 0.15
+# Stored with every overall score so the watcher only compares like with like.
+METHOD_CARDS = "cards-v1"
+METHOD_BLEND = "cards+crisis-v1"
 
 
 class StockAnalysis(BaseModel):
@@ -33,6 +40,9 @@ class StockAnalysis(BaseModel):
     price_source: str | None
     overall_score: float | None
     overall_explanation: str
+    strategy_score: float | None = None
+    score_method: str = METHOD_CARDS
+    crisis: CrisisCard | None = None
     passes: list[str]
     cards: list[CardResult]
     benchmark: BenchmarkComparison | None
@@ -69,7 +79,8 @@ class StockAnalysis(BaseModel):
         lines.append(f"Passes: {', '.join(self.passes) or 'none'}")
         lines.append(f"**{self.verdict()}**")
         lines += ["", self.red_flags.to_markdown()]
-        lines += ["", "_Crisis report card: coming in build step 5 (events)._"]
+        if self.crisis is not None:
+            lines += ["", self.crisis.to_markdown()]
         if self.benchmark:
             b = self.benchmark
             lines += ["", f"## vs {b.benchmark} ({b.basis})", "| period | stock | index | difference |", "|---|---|---|---|"]
@@ -106,11 +117,18 @@ def analyze_snapshot(
     cards: list[StrategyCard] | None = None,
     news: list[NewsItem] | None = None,
     news_note: str | None = None,
+    crisis: CrisisCard | None = None,
 ) -> StockAnalysis:
     metrics = compute_metrics(snap)
     flags = scan(snap, metrics, news, news_note)
     results = [card.score_fn(metrics) for card in (cards or ALL_CARDS)]
-    score, why = overall(results)
+    strategy, why = overall(results)
+    score, method = strategy, METHOD_CARDS
+    if strategy is not None and crisis is not None and crisis.counts_in_overall and crisis.score is not None:
+        score = round((1 - CRISIS_WEIGHT) * strategy + CRISIS_WEIGHT * crisis.score, 1)
+        method = METHOD_BLEND
+        why += (f" Overall = {100 - CRISIS_WEIGHT * 100:.0f}% strategy ({strategy:.0f}) + "
+                f"{CRISIS_WEIGHT * 100:.0f}% crisis report card ({crisis.score:.0f}).")
     last = snap.bars[-1] if snap.bars else None
     bench = compare(snap.ticker, snap.bars, snap.benchmark_ticker, snap.benchmark_bars) if snap.bars and snap.benchmark_bars else None
     notes = list(snap.notes)
@@ -121,7 +139,7 @@ def analyze_snapshot(
         ticker=snap.ticker, as_of=snap.as_of, computed_at=utcnow(),
         price=last.close if last else None, currency=last.currency if last else None,
         price_source=f"{last.source} close {last.date}, fetched {last.fetched_at:%Y-%m-%d %H:%M} UTC" if last else None,
-        overall_score=score, overall_explanation=why,
+        overall_score=score, overall_explanation=why, strategy_score=strategy, score_method=method, crisis=crisis,
         passes=[c.name for c in results if c.status == "pass"],
         cards=results, benchmark=bench, red_flags=flags, metrics=metrics, notes=notes,
     )
@@ -154,7 +172,9 @@ def save_scores(store: Store, analysis: StockAnalysis) -> None:
         store.conn.execute(
             "INSERT INTO scores (ticker, strategy_id, score, details_json, computed_at) VALUES (?,?,?,?,?)",
             (analysis.ticker, "overall", analysis.overall_score,
-             json.dumps({"explanation": analysis.overall_explanation, "passes": analysis.passes}), ts),
+             json.dumps({"explanation": analysis.overall_explanation, "passes": analysis.passes,
+                         "method": analysis.score_method, "strategy_score": analysis.strategy_score,
+                         "crisis_score": analysis.crisis.score if analysis.crisis else None}), ts),
         )
 
 
@@ -171,7 +191,12 @@ def fetch_news(md: MarketData, ticker: str) -> tuple[list[NewsItem] | None, str 
 def analyze_stock(md: MarketData, ticker: str, as_of: dt.date | None = None, save: bool = True) -> StockAnalysis:
     snap = load_snapshot(md, ticker, as_of)
     news, note = fetch_news(md, snap.ticker)
-    result = analyze_snapshot(snap, news=news, news_note=note)
+    crisis = None
+    try:
+        crisis = load_crisis_card(md, snap.ticker, as_of)
+    except (ProviderError, EventsFileError) as exc:
+        snap.notes.append(f"Crisis report card skipped: {exc}")
+    result = analyze_snapshot(snap, news=news, news_note=note, crisis=crisis)
     if save:
         sync_cards(md.store)
         save_scores(md.store, result)

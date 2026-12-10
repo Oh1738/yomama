@@ -22,6 +22,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from oivey.analysis.benchmark import compare
+from oivey.analysis.explain import explain_move
 from oivey.analysis.snapshot import benchmark_for
 from oivey.data.providers.base import ProviderError
 from oivey.data.service import MarketData, build_market_data, normalize_ticker
@@ -93,9 +94,11 @@ def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPS
     @mcp.tool(name="oivey_analyze_stock", title="Analyze and double-check a stock", annotations=READ)
     def analyze(ticker: Ticker, response_format: Fmt = "markdown") -> str:
         """Full check of one stock: Layer 1 (scores vs all 10 strategy cards, each rule with its number
-        and source, overall 0-100), Layer 2 (independent red-flag scan: debt, earnings, dilution, cash
-        flow, one-off profits, news), and performance vs the index over 1m-5y. Ends with whether it may
-        be proposed as a pick (both layers must pass). Takes ~5-20 s on first call (data is cached).
+        and source), Layer 2 (independent red-flag scan: debt, earnings, dilution, cash flow, one-off
+        profits, news), the crisis report card (each big sell-off since 2007: drop vs the index, time
+        back to the old high, came back stronger or stayed broken), and performance vs the index over
+        1m-5y. Overall 0-100 = 85% strategy cards + 15% crisis card. Ends with whether it may be proposed
+        as a pick (both layers must pass). First call can take ~10-30 s (20 years of prices, then cached).
         Saves the scores for tracking. Not financial advice."""
         a = state.run(lambda md: analyze_stock(md, ticker))
         if response_format == "json":
@@ -118,6 +121,31 @@ def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPS
             return "\n".join([f"{t} vs {bench} ({c.basis}); beat the index in {won} of {known} periods",
                               "| period | stock | index | difference |", "|---|---|---|---|", *rows, f"Source: {c.source}"])
         return state.run(go)
+
+    @mcp.tool(name="oivey_explain_move", title="Explain a price move (events that overlapped)", annotations=READ)
+    def explain(
+        ticker: Ticker,
+        date: Annotated[str | None, Field(pattern=r"^\d{4}-\d{2}-\d{2}$",
+                                          description="Day to explain, YYYY-MM-DD. Omit to list the biggest unusual moves of the last 12 months.")] = None,
+        response_format: Fmt = "markdown",
+    ) -> str:
+        """Why might a stock have jumped or dropped? Measures the move vs the index (abnormal return =
+        stock - index; unusual = 3x its normal swing), then lists what HAPPENED AT THE SAME TIME, in this
+        order: company events (earnings with EPS surprise, splits, dividends), whether the whole market
+        moved, world events from the curated timeline (wars, crises, rate decisions, elections), and news
+        headlines from GDELT (last ~12 months only; it allows 1 request per 5 s, so this can take ~15 s).
+        Overlap is NOT cause: present matches as 'happened at the same time', never as the reason.
+        Not financial advice."""
+        day = None
+        if date:
+            try:
+                day = dt.date.fromisoformat(date)
+            except ValueError:
+                raise ToolError(f"'{date}' is not a real date. Use YYYY-MM-DD, e.g. 2023-10-09.") from None
+            if day > dt.date.today():
+                raise ToolError("That date is in the future - nothing to explain yet.")
+        r = state.run(lambda md: explain_move(md, ticker, day))
+        return r.model_dump_json() if response_format == "json" else r.to_markdown()
 
     @mcp.tool(name="oivey_list_strategies", title="List strategy cards", annotations=READ_LOCAL)
     def list_strategies(response_format: Fmt = "markdown") -> str:

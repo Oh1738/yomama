@@ -140,7 +140,16 @@ class Pick(BaseModel):
                   for c in d.get("cards", [])]
         flags = self.red_flags.get("flags", [])
         lines.append("Red flags: " + ("; ".join(f"{f['severity'].upper()} {f['title']} ({f['detail']})" for f in flags) or "none"))
-        lines.append("Crisis report card: coming in build step 5.")
+        crisis = d.get("crisis")
+        if crisis and crisis.get("lines"):
+            sc = crisis.get("score")
+            lines.append(f"Crisis report card vs {crisis.get('benchmark')}"
+                         + (f" ({sc:.0f}/100)" if sc is not None else "") + ":")
+            lines += [f"  - {ln}" for ln in crisis["lines"]]
+        elif "crisis" in d:
+            lines.append("Crisis report card: no crisis could be measured for this stock.")
+        else:
+            lines.append("Crisis report card: not stored with this pick (made before crisis cards existed).")
         lines.append(f"Suggested size: at most {d.get('max_position_pct', 8)}% of your portfolio (per-stock cap); "
                      "app picks belong in the satellite part, most money stays in index funds.")
         if self.status == "waiting" and self.wait_until:
@@ -199,6 +208,9 @@ def create_pick(store: Store, analysis, now: dt.datetime | None = None) -> tuple
         "cards": [{"id": c.card_id, "name": c.name, "status": c.status, "score": c.score} for c in analysis.cards],
         "price": analysis.price, "currency": analysis.currency, "price_source": analysis.price_source,
         "verdict": analysis.verdict(), "as_of": analysis.as_of.isoformat(),
+        "crisis": ({"score": analysis.crisis.score, "benchmark": analysis.crisis.benchmark,
+                    "lines": analysis.crisis.short_lines(), "source": analysis.crisis.source}
+                   if getattr(analysis, "crisis", None) is not None else None),
         "max_position_pct": float(get_setting(store, "max_position_pct")),
     }
     with store.conn:

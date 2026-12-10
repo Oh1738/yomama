@@ -42,6 +42,14 @@ class NoDataError(ProviderError):
     """Provider answered but had no data (bad ticker, delisted, or range too short)."""
 
 
+class PartialDataError(ProviderError):
+    """Some parts came back, some failed. `.data` holds what did come back."""
+
+    def __init__(self, message: str, data: object) -> None:
+        super().__init__(message)
+        self.data = data
+
+
 class RateLimitError(ProviderError):
     """Provider said slow down."""
 
@@ -86,6 +94,17 @@ class NewsItem(BaseModel):
     url: str | None = None
     published_at: dt.datetime
     news_source: str | None = None
+    source: str
+    fetched_at: dt.datetime
+
+
+class CompanyEvent(BaseModel):
+    """Something the company itself did on a day: earnings report, split, dividend."""
+
+    ticker: str
+    date: dt.date
+    kind: str = Field(description="earnings | split | dividend")
+    title: str
     source: str
     fetched_at: dt.datetime
 

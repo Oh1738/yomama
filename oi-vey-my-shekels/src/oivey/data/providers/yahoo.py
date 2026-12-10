@@ -14,10 +14,12 @@ from collections.abc import Callable
 from typing import Any
 
 from oivey.data.providers.base import (
+    CompanyEvent,
     Financials,
     FundamentalValue,
     NewsItem,
     NoDataError,
+    PartialDataError,
     PriceBar,
     PriceProvider,
     ProviderError,
@@ -154,6 +156,17 @@ def _market_time(t: Any) -> dt.datetime | None:
     return None
 
 
+def _to_date(ts: Any) -> dt.date | None:
+    if isinstance(ts, dt.datetime):
+        return ts.date()
+    if isinstance(ts, dt.date):
+        return ts
+    try:
+        return dt.date.fromisoformat(str(ts)[:10])
+    except ValueError:
+        return None
+
+
 def _guess_currency(ticker: str) -> str | None:
     """Last-resort fallback only when Yahoo did not tell us the currency."""
     if ticker.upper().endswith(".TA"):
@@ -177,6 +190,16 @@ def _name_keywords(ticker: str, info: dict) -> set[str]:
         if isinstance(name, str):
             words.update(w for w in re.split(r"[^a-z0-9]+", name.lower()) if len(w) >= 3)
     return {w for w in words if w and w not in NAME_STOPWORDS}
+
+
+def _first_name_word(info: dict) -> str | None:
+    for key in ("longName", "shortName"):
+        name = info.get(key)
+        if isinstance(name, str):
+            words = [w for w in re.split(r"[^a-z0-9]+", name.lower()) if w and w != "the"]
+            if words:
+                return words[0]
+    return None
 
 
 def _mentions(text: str, keywords: set[str]) -> bool:
@@ -394,6 +417,115 @@ class YahooProvider(PriceProvider):
             if isinstance(d, dt.date):
                 out.append(d)
         return sorted(set(out))
+
+    # ---------------------------------------------------------- company events
+    def get_company_events(self, ticker: str, earnings_limit: int = 60) -> list[CompanyEvent]:
+        """Past earnings reports (with EPS vs estimate), splits and dividends.
+
+        Each part is fetched on its own; one failing doesn't lose the others. Raises
+        ProviderError only if all three fail.
+        """
+        t = self._ticker_factory(ticker)
+        now = utcnow()
+        _, mult = normalize_currency(_guess_currency(ticker))  # TASE dividends come in agorot
+        out: list[CompanyEvent] = []
+        errors: list[str] = []
+
+        def ev(day: dt.date, kind: str, title: str, what: str) -> CompanyEvent:
+            return CompanyEvent(ticker=ticker, date=day, kind=kind, title=title,
+                                source=f"{SOURCE}:{what}", fetched_at=now)
+
+        try:
+            earnings = self._earnings_events(t, ticker, earnings_limit, now, "earnings_dates")
+            recent = now.date() - dt.timedelta(days=400)
+            if ticker.upper().endswith(".TA") and not any(recent <= e.date <= now.date() for e in earnings):
+                # Yahoo's earnings history for TASE lines is often stale (TEVA.TA stops in 2013).
+                # Dual-listed companies report the same day in New York: borrow those dates,
+                # but only if the US symbol is the same company (names must match).
+                us = self._us_twin(t, ticker)
+                if us is not None:
+                    twin = self._earnings_events(us[1], ticker, earnings_limit, now, f"earnings_dates of US listing {us[0]}")
+                    if twin:
+                        earnings = twin
+            out.extend(earnings)
+        except Exception as exc:
+            errors.append(f"earnings: {exc}")
+        try:
+            for ts, ratio in (t.splits.items() if t.splits is not None else []):
+                r, day = _num(ratio), _to_date(ts)
+                if r and r > 0 and day:
+                    label = f"{r:g}-for-1 stock split" if r >= 1 else f"1-for-{1 / r:g} reverse split"
+                    out.append(ev(day, "split", label, "splits"))
+        except Exception as exc:
+            errors.append(f"splits: {exc}")
+        try:
+            for ts, amount in (t.dividends.items() if t.dividends is not None else []):
+                v, day = _num(amount), _to_date(ts)
+                if v and v > 0 and day:
+                    out.append(ev(day, "dividend", f"Dividend {v * mult:.4g} per share (ex-date)", "dividends"))
+        except Exception as exc:
+            errors.append(f"dividends: {exc}")
+        if len(errors) == 3:
+            raise ProviderError(f"Yahoo company events failed for {ticker}: {'; '.join(errors)}")
+        out.sort(key=lambda e: (e.date, e.kind))
+        if errors:
+            raise PartialDataError(f"Yahoo company events for {ticker} partly failed: {'; '.join(errors)}", out)
+        return out
+
+    @staticmethod
+    def _earnings_events(t: Any, ticker: str, limit: int, now: dt.datetime, what: str) -> list[CompanyEvent]:
+        df = t.get_earnings_dates(limit=limit)
+        out: list[CompanyEvent] = []
+        seen: set[dt.date] = set()
+        if df is None or not len(df):
+            return out
+        for ts, row in df.iterrows():
+            day = _to_date(ts)
+            if day is None or day in seen:
+                continue
+            seen.add(day)
+            est, rep = _num(row.get("EPS Estimate")), _num(row.get("Reported EPS"))
+            surprise = _num(row.get("Surprise(%)"))
+            if rep is None:
+                title = "Earnings date (scheduled)" if day > now.date() else "Earnings report"
+            else:
+                title = f"Earnings report: EPS {rep:g}" + (f" vs {est:g} expected" if est is not None else "")
+                if surprise is not None:
+                    title += f" ({surprise:+.1f}% surprise)"
+            out.append(CompanyEvent(ticker=ticker, date=day, kind="earnings", title=title,
+                                    source=f"{SOURCE}:{what}", fetched_at=now))
+        return out
+
+    def _us_twin(self, t: Any, ticker: str) -> tuple[str, Any] | None:
+        """(symbol, yfinance Ticker) of the same company's US listing, or None.
+        Same company = the first word of both names matches (TEVA PHARMA IND ~ Teva Pharmaceutical)."""
+        base = ticker.upper().removesuffix(".TA")
+        try:
+            ta_first = _first_name_word(t.info or {})
+            us = self._ticker_factory(base)
+            us_info = us.info or {}
+        except Exception:
+            return None
+        us_first = _first_name_word(us_info)
+        if not ta_first or not us_first or us_info.get("quoteType") not in (None, "EQUITY"):
+            return None
+        short, long_ = sorted((ta_first, us_first), key=len)
+        if len(short) < 3 or not long_.startswith(short):
+            return None
+        return base, us
+
+    def get_company_name(self, ticker: str) -> str | None:
+        """Company name for news searches, without Ltd/Inc noise. None if Yahoo won't say."""
+        try:
+            info = self._ticker_factory(ticker).info or {}
+        except Exception:
+            return None
+        name = info.get("longName") or info.get("shortName")
+        if not isinstance(name, str):
+            return None
+        words = [w.strip("-'") for w in re.split(r"[^A-Za-z0-9&'-]+", name)]
+        words = [w for w in words if len(w) >= 2 and w.lower() not in NAME_STOPWORDS]
+        return " ".join(words[:2]) or None
 
     # ------------------------------------------------------------------- news
     def get_company_news(self, ticker: str, start: dt.date, end: dt.date) -> list[NewsItem]:

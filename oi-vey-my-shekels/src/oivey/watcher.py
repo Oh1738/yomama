@@ -145,11 +145,14 @@ def market_traded_today(md: MarketData, market: str, now: dt.datetime) -> bool:
     return any(b.date == day for b in bars)
 
 
-def _previous_score(store, ticker: str, before: dt.datetime) -> tuple[float, str] | None:
+def _previous_score(store, ticker: str, before: dt.datetime, method: str = "cards-v1") -> tuple[float, str] | None:
+    """Last overall score from before today, scored the SAME way (cards only vs cards+crisis),
+    so a change of method never looks like the stock getting worse."""
     row = store.conn.execute(
         "SELECT score, computed_at FROM scores WHERE ticker=? AND strategy_id='overall' AND score IS NOT NULL "
-        "AND computed_at < ? ORDER BY computed_at DESC LIMIT 1",
-        (ticker, _iso(before)),
+        "AND computed_at < ? AND COALESCE(json_extract(details_json, '$.method'), 'cards-v1') = ? "
+        "ORDER BY computed_at DESC LIMIT 1",
+        (ticker, _iso(before), method),
     ).fetchone()
     return (row[0], row[1][:10]) if row else None
 
@@ -195,12 +198,12 @@ def check_daily(md: MarketData, w: Watched, cfg: Config, day: dt.date, now: dt.d
     store = md.store
     out: list[Alert] = []
     local_midnight = dt.datetime.combine(day, dt.time(0), mh.TZ[w.market])
-    prev = _previous_score(store, w.ticker, before=local_midnight)
-    a = analyze_stock(md, w.ticker, save=save)
+    a = analyze_stock(md, w.ticker, save=save)  # saves with computed_at=now, after local midnight
+    prev = _previous_score(store, w.ticker, before=local_midnight, method=getattr(a, "score_method", "cards-v1"))
     if prev is not None and a.overall_score is not None and prev[0] - a.overall_score >= cfg.score_drop:
         out.append(Alert(
             key=f"score:{w.ticker}:{day}", ticker=w.ticker, trigger="score_drop",
-            text=f"📊 {w.ticker} strategy score {prev[0]:.0f} -> {a.overall_score:.0f} "
+            text=f"📊 {w.ticker} overall score {prev[0]:.0f} -> {a.overall_score:.0f} "
                  f"({a.overall_score - prev[0]:+.0f}) since {prev[1]}.\n"
                  f"Cards passing now: {', '.join(a.passes) or 'none'}. Ask Claude to analyze {w.ticker} for the why.\n"
                  f"source: {a.price_source}",
