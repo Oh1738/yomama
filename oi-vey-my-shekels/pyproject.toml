@@ -1,0 +1,41 @@
+[project]
+name = "oivey"
+version = "0.1.0"
+description = "Oi Vey My Shekels - personal investing research + discipline app. Not financial advice. Never trades."
+requires-python = ">=3.11"
+dependencies = [
+    "yfinance>=0.2.50",
+    "pandas>=2.0",
+    "pydantic>=2.5",
+    "python-dotenv>=1.0",
+    "requests>=2.31",
+    "mcp>=2.3,<3",  # v2 SDK: FastMCP is now MCPServer
+    "pyyaml>=6.0",  # data/events.yaml (curated world events)
+    "tzdata>=2024.1",  # Windows has no system time-zone database for zoneinfo
+    "fastapi>=0.115",  # step 7: local dashboard (localhost only)
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]  # httpx: FastAPI TestClient
+
+[project.scripts]
+oivey-fetch = "oivey.data.check:main"
+oivey-analyze = "oivey.strategies.cli:main"
+oivey-mcp = "oivey.mcp_server:main"
+oivey-watch = "oivey.watcher:main"
+oivey-dash = "oivey.dashboard.app:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"oivey.dashboard" = ["static/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

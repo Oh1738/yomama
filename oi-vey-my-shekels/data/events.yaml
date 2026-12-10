@@ -1,0 +1,245 @@
+# Curated world / market events for Oi Vey My Shekels (build step 5).
+#
+# These are shown on charts and in "explain a move" as things that HAPPENED AT THE SAME TIME
+# as a price move. Overlap is not cause - the app never says an event caused a move.
+#
+# Fields
+#   date      the day it happened (YYYY-MM-DD)
+#   title     short label for the chart marker
+#   category  crisis | war | rates | election | policy | bank | health
+#   region    global | US | IL   - which benchmark it matters for (global = both)
+#   source    a link you can check. Edit freely; keep a source on every line.
+#   crisis    (optional) makes it a row on the crisis report card:
+#     name    short name shown on the card
+#     start   the last "normal" day before the fall. The card uses the stock's highest
+#             close in the 2 weeks up to this day as its "previous high" (pre-crisis level).
+#     end     last day to look for the bottom (the stock's lowest close in start..end).
+#     note    where the window came from.
+# Market windows are approximate peak-to-trough dates of the relevant index; the card
+# always measures each stock on its own closes, so a few days either way changes little.
+
+events:
+  - date: 2007-10-09
+    title: 2008 financial crisis (S&P 500 peak before the fall)
+    category: crisis
+    region: global
+    source: https://en.wikipedia.org/wiki/2008_financial_crisis
+    crisis:
+      name: 2008 financial crisis
+      start: 2007-10-09
+      end: 2009-03-31
+      note: S&P 500 closing peak 2007-10-09, bottom March 2009
+
+  - date: 2008-09-15
+    title: Lehman Brothers files for bankruptcy
+    category: bank
+    region: global
+    source: https://en.wikipedia.org/wiki/Bankruptcy_of_Lehman_Brothers
+
+  - date: 2011-08-05
+    title: S&P downgrades US government debt (AA+)
+    category: crisis
+    region: global
+    source: https://en.wikipedia.org/wiki/August_2011_stock_markets_fall
+    crisis:
+      name: 2011 US downgrade
+      start: 2011-07-22
+      end: 2011-10-31
+      note: summer 2011 sell-off (US downgrade + euro debt crisis)
+
+  - date: 2014-07-08
+    title: Gaza war (Operation Protective Edge) begins
+    category: war
+    region: IL
+    source: https://en.wikipedia.org/wiki/2014_Gaza_War
+
+  - date: 2015-08-11
+    title: China devalues the yuan; global sell-off
+    category: crisis
+    region: global
+    source: https://en.wikipedia.org/wiki/2015%E2%80%932016_stock_market_selloff
+    crisis:
+      name: 2015-16 sell-off
+      start: 2015-08-10
+      end: 2016-02-29
+      note: 2015-16 sell-off, bottom February 2016
+
+  - date: 2016-06-23
+    title: Brexit referendum
+    category: election
+    region: global
+    source: https://en.wikipedia.org/wiki/2016_United_Kingdom_European_Union_membership_referendum
+
+  - date: 2016-11-08
+    title: US presidential election
+    category: election
+    region: US
+    source: https://en.wikipedia.org/wiki/2016_United_States_presidential_election
+
+  - date: 2018-10-01
+    title: Q4 2018 sell-off (Fed hikes, US-China trade war)
+    category: crisis
+    region: global
+    source: https://en.wikipedia.org/wiki/China%E2%80%93United_States_trade_war
+    crisis:
+      name: Q4 2018 sell-off
+      start: 2018-09-20
+      end: 2018-12-31
+      note: S&P 500 peak 2018-09-20, bottom 2018-12-24
+
+  - date: 2019-04-09
+    title: Israeli Knesset election (April 2019)
+    category: election
+    region: IL
+    source: https://en.wikipedia.org/wiki/April_2019_Israeli_legislative_election
+
+  - date: 2019-09-17
+    title: Israeli Knesset election (September 2019)
+    category: election
+    region: IL
+    source: https://en.wikipedia.org/wiki/September_2019_Israeli_legislative_election
+
+  - date: 2020-02-20
+    title: COVID-19 crash begins
+    category: health
+    region: global
+    source: https://en.wikipedia.org/wiki/2020_stock_market_crash
+    crisis:
+      name: COVID crash 2020
+      start: 2020-02-19
+      end: 2020-04-30
+      note: S&P 500 peak 2020-02-19, bottom 2020-03-23
+
+  - date: 2020-03-02
+    title: Israeli Knesset election (March 2020)
+    category: election
+    region: IL
+    source: https://en.wikipedia.org/wiki/2020_Israeli_legislative_election
+
+  - date: 2020-03-11
+    title: WHO declares COVID-19 a pandemic
+    category: health
+    region: global
+    source: https://www.who.int/director-general/speeches/detail/who-director-general-s-opening-remarks-at-the-media-briefing-on-covid-19---11-march-2020
+
+  - date: 2020-11-03
+    title: US presidential election
+    category: election
+    region: US
+    source: https://en.wikipedia.org/wiki/2020_United_States_presidential_election
+
+  - date: 2021-03-23
+    title: Israeli Knesset election (March 2021)
+    category: election
+    region: IL
+    source: https://en.wikipedia.org/wiki/2021_Israeli_legislative_election
+
+  - date: 2022-01-04
+    title: 2022 rate-hike bear market begins
+    category: rates
+    region: global
+    source: https://www.federalreserve.gov/newsevents/pressreleases/monetary20220316a.htm
+    crisis:
+      name: 2022 rate hikes
+      start: 2022-01-03
+      end: 2022-10-31
+      note: S&P 500 peak 2022-01-03, bottom 2022-10-12 (Fed and Bank of Israel hiking)
+
+  - date: 2022-02-24
+    title: Russia invades Ukraine
+    category: war
+    region: global
+    source: https://en.wikipedia.org/wiki/Russian_invasion_of_Ukraine
+
+  - date: 2022-03-16
+    title: Fed raises rates for the first time since 2018
+    category: rates
+    region: US
+    source: https://www.federalreserve.gov/newsevents/pressreleases/monetary20220316a.htm
+
+  - date: 2022-04-11
+    title: Bank of Israel raises rate to 0.35% (first hike since 2018)
+    category: rates
+    region: IL
+    source: https://boi.org.il/en/communication-and-publications/press-releases/the-monetary-committee-decides-on-april-11-2022-to-increase-the-interest-rate-to-035-percent/
+
+  - date: 2022-11-01
+    title: Israeli Knesset election (November 2022)
+    category: election
+    region: IL
+    source: https://en.wikipedia.org/wiki/2022_Israeli_legislative_election
+
+  - date: 2023-01-04
+    title: Israeli judicial overhaul announced
+    category: policy
+    region: IL
+    source: https://en.wikipedia.org/wiki/2023_Israeli_judicial_reform
+
+  - date: 2023-03-10
+    title: Silicon Valley Bank collapses
+    category: bank
+    region: global
+    source: https://en.wikipedia.org/wiki/Collapse_of_Silicon_Valley_Bank
+
+  - date: 2023-10-07
+    title: October 7 attack on Israel; war begins
+    category: war
+    region: IL
+    source: https://en.wikipedia.org/wiki/October_7_attacks
+    crisis:
+      name: Oct 7 war 2023
+      start: 2023-10-05
+      end: 2023-11-30
+      note: last TASE session before the attack was 2023-10-05
+
+  - date: 2024-04-14
+    title: Iran's first direct missile and drone attack on Israel
+    category: war
+    region: IL
+    source: https://en.wikipedia.org/wiki/April_2024_Iranian_strikes_against_Israel
+
+  - date: 2024-10-01
+    title: Iran's second missile attack on Israel
+    category: war
+    region: IL
+    source: https://en.wikipedia.org/wiki/October_2024_Iranian_strikes_against_Israel
+
+  - date: 2024-11-05
+    title: US presidential election
+    category: election
+    region: US
+    source: https://en.wikipedia.org/wiki/2024_United_States_presidential_election
+
+  - date: 2025-04-02
+    title: US "Liberation Day" tariffs announced
+    category: policy
+    region: global
+    source: https://en.wikipedia.org/wiki/Liberation_Day_tariffs
+    crisis:
+      name: 2025 tariff shock
+      start: 2025-04-02
+      end: 2025-05-15
+      note: sharp sell-off 3-8 April 2025
+
+  - date: 2025-06-13
+    title: Israel-Iran war (Twelve-Day War) begins
+    category: war
+    region: IL
+    source: https://en.wikipedia.org/wiki/Twelve-Day_War
+    crisis:
+      name: Twelve-Day War 2025
+      start: 2025-06-12
+      end: 2025-06-30
+      note: war 13-24 June 2025
+
+  - date: 2025-06-24
+    title: Israel-Iran ceasefire
+    category: war
+    region: IL
+    source: https://en.wikipedia.org/wiki/Twelve-Day_War
+
+  - date: 2026-10-27
+    title: Israeli Knesset election (October 2026)
+    category: election
+    region: IL
+    source: https://en.wikipedia.org/wiki/2026_Israeli_legislative_election

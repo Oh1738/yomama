@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OI VEY MY SHEKELS_</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;500;600&amp;display=swap">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <div class="brand">
+      <h1 class="wordmark"><a href="#/dash">OI VEY MY SHEKELS_</a></h1>
+      <nav aria-label="Sections" class="nav">
+        <a href="#/dash" data-view="dash">DASH</a>
+        <a href="#/picks" data-view="picks">PICKS</a>
+        <a href="#/watcher" data-view="watcher">WATCHER</a>
+        <a href="#/strategies" data-view="strategies">STRATEGIES</a>
+        <a href="#/scoreboard" data-view="scoreboard">SCOREBOARD</a>
+      </nav>
+    </div>
+    <div class="status mono" id="status" aria-live="polite"></div>
+  </header>
+  <div id="problems" class="problems" hidden></div>
+  <main id="view" tabindex="-1"><p class="muted mono">LOADING…</p></main>
+  <footer class="foot" id="foot">
+    Research and discipline tool - not financial advice. It never trades: you place every order yourself in your broker.
+    Free data is delayed ~15-20 min and can be wrong. Events shown next to a move happened at the same time - that is not proof of cause.
+  </footer>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>
