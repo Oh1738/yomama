@@ -389,7 +389,8 @@ def test_pick_card_shows_crisis_lines(store):
     a = SimpleNamespace(eligible_for_pick=True, ticker="S", passes=["Quality"], cards=[], price=10.0, currency="USD",
                         price_source="test", verdict=lambda: "ok", as_of=TODAY, overall_score=70.0,
                         red_flags=SimpleNamespace(model_dump_json=lambda exclude=None: '{"flags": []}'), crisis=card)
-    pick, _ = create_pick(store, a, now=NOW)
+    from helpers import pass_gate
+    pick, _ = create_pick(pass_gate(store), a, now=NOW)
     text = pick.to_markdown(now=NOW)
     assert "Crisis report card vs I (62/100)" in text and "Test crash: -40%, -10 pts vs index, came back stronger" in text
 

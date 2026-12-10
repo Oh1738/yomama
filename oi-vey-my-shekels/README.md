@@ -101,6 +101,9 @@ Tools (all names start with `oivey_`):
 | `oivey_watchlist` | list / add / remove | journal |
 | `oivey_settings` | alert thresholds, per-stock cap, stop-loss prices | settings |
 | `oivey_alerts` | what the watcher sent and whether it reached Telegram | no |
+| `oivey_money_health` | the gate: emergency fund, debt, 5-year money, risk quiz; sources | your answers (local) |
+| `oivey_check_trade` | BEFORE you trade: real cost (fee, FX, tax estimate), cap + core/satellite, cooling-off | starts a 24h timer |
+| `oivey_scoreboard` | approved AND rejected picks vs the index since you decided | no |
 
 There is **no** tool that places an order. "Approve" only writes to your journal.
 Coming later: explain a price move (step 5), money-health status (step 6).
@@ -215,6 +218,61 @@ Ask Claude things like:
 - For the dashboard (step 7): `oivey.analysis.explain.chart_data(md, "TEVA.TA")` returns
   prices, the index rebased to the stock, abnormal moves with their overlaps, event markers
   and crisis bands.
+
+## Step 6 — Money Health gate, guardrails, behavior guard, scoreboard
+
+**Simple version:** before the app shows you any pick, it checks your basics. Do you have an
+emergency fund? Any expensive debt? Is any of this money needed in the next 5 years? Plus a
+quick risk quiz. Fail one and it tells you what to fix first. Before you trade, it shows the
+*real* cost (fees, dollar conversion, tax) and whether you'd break your own limits. Buying
+right after a spike, or selling right after a crash, triggers a 24-hour "sleep on it". The
+scoreboard shows whether your approvals (and rejections) actually beat the index.
+
+Tell Claude: *"Let's do my money health check"*, then *"I'm thinking of buying 10 TEVA.TA at
+120, check it"*, then *"Show my scoreboard"*.
+
+**Detailed version:**
+- **Gate** (`oivey_money_health`). Picks are blocked until it passes; your answers stay in your local DB.
+  - EMERGENCY FUND: ≥ 3 months of expenses ([Investor.gov](https://www.investor.gov/sites/investorgov/files/2019-02/Saving-and-Investing.pdf)).
+  - DEBT: no credit-card / minus / non-bank debt (~8%+) ([Investor.gov](https://www.investor.gov/introduction-investing/investing-basics/save-and-invest/pay-credit-cards-or-other-high-interest)).
+  - 5-YEAR MONEY: nothing you'll need within ~5 years in single stocks ([Investor.gov](https://www.investor.gov/introduction-investing/getting-started/asset-allocation)).
+  - RISK: 5-question quiz. Low tolerance doesn't block, but it holds single stocks to 5%
+    ([ISA first steps](https://www.investors.isa.gov.il/nav-index/nav-bar/getting-started?nav_node=menu-612dd843cbed9)).
+- **Guardrails** (`oivey_check_trade`):
+  - Per-stock cap (`max_position_pct`, default 8%).
+  - Core/satellite: single stocks ≤ `satellite_max_pct` (default 20%) of your investments. Index funds count as core.
+    Mark logged ones with `core_tickers`, and enter money held elsewhere (gemel lehashkaa, hishtalmut...) as `core_elsewhere`.
+    Why: 79% of active US large-cap funds trailed the S&P 500 in 2025 ([SPIVA](https://www.spglobal.com/spdji/en/spiva/article/spiva-us-year-end-2025/)).
+  - Real cost:
+    - your broker fee (`fee_pct_tase`, `fee_min_tase`, `fee_pct_us`, `fee_min_us`)
+    - ILS↔USD conversion (`fx_spread_pct`, at Yahoo's live rate)
+    - for sells, a capital-gains tax estimate
+  - **The fee defaults are placeholders.** Set your broker's real numbers.
+- **Israeli tax facts used** (researched 2026-12-10; rules change, so open the links):
+  - 25% on the real capital gain, 30% for a 10%+ shareholder
+    ([Tax Authority form 1322](https://www.gov.il/BlobFolder/service/reporting-and-payment-2025-annual-tax-report-for-individuals/he/Service_Pages_Income_tax_annual-report-2026_1322-2025.pdf)).
+    The app estimates on the nominal ILS gain, so it errs high.
+  - Surtax: +3% above 721,560 ILS/yr (2026)
+    ([2026 booklet](https://www.gov.il/BlobFolder/generalpage/income-tax-monthly-deductions-booklet/he/generalInformation_income-tax-monthly-deductions-booklet_monthly-deductions-booklet-2026.pdf)),
+    plus +2% on capital income since 2025 ([instruction 05/2025](https://www.gov.il/BlobFolder/policy/inst-05-2025/he/IncomeTax_inst-05-2025.pdf)).
+  - US dividends: 25% withheld with a W-8BEN, 30% without ([IRS treaty table](https://www.irs.gov/pub/irs-lbi/tax-treaty-table-1.pdf)).
+  - Keren hishtalmut: gains tax-free after 6 years ([Kol Zchut](https://www.kolzchut.org.il/he/%D7%A7%D7%A8%D7%9F_%D7%94%D7%A9%D7%AA%D7%9C%D7%9E%D7%95%D7%AA)).
+  - Kupat gemel lehashkaa: up to 83,641 ILS/yr. Withdraw any time paying 25% on the real gain, or
+    tax-free as a monthly annuity from 60 ([Kol Zchut](https://www.kolzchut.org.il/he/%D7%A4%D7%98%D7%95%D7%A8_%D7%9E%D7%9E%D7%A1_%D7%A2%D7%9C_%D7%A8%D7%95%D7%95%D7%97%D7%99%D7%9D_%D7%91%D7%A7%D7%95%D7%A4%D7%AA_%D7%92%D7%9E%D7%9C_%D7%9C%D7%94%D7%A9%D7%A7%D7%A2%D7%94_%D7%94%D7%9E%D7%A9%D7%95%D7%9C%D7%9E%D7%AA_%D7%9B%D7%A7%D7%A6%D7%91%D7%94_%D7%9C%D7%90%D7%97%D7%A8_%D7%92%D7%99%D7%9C_60)).
+    Fill these tax-advantaged buckets before a taxable account.
+  - All facts and links live in `src/oivey/money_health/knowledge.py`. `oivey_money_health` with action `sources` lists them.
+- **Behavior guard**: a buy after a rise of ≥ `spike_pct` (default 10%) in 5 sessions, or an
+  unusual up-day in the last 3, triggers it. So does the mirror case for sells.
+  - Approving such a pick turns into a forced 24h wait, and the crisis report card is shown first.
+  - `oivey_check_trade` starts the same 24h timer.
+  - Logging a trade made during a cooling-off is still allowed (the journal records reality), with a note.
+- **Scoreboard** (`oivey_scoreboard`): every approved and rejected pick, measured from the close on the
+  decision day vs the index. Shows:
+  - the average excess return for approved and for rejected picks
+  - "your gut" = approved minus rejected
+  - each strategy card's live record
+
+  Under 10 decisions it says it's too early to tell skill from luck.
 
 ## Tests (offline)
 

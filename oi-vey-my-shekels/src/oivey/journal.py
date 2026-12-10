@@ -40,7 +40,24 @@ SETTINGS: dict[str, SettingSpec] = {
         help="Default stop-loss: alert when a holding is this % below your average cost. 0 = off."),
     "score_drop_points": SettingSpec(default="10", low=1, high=100,
         help="Alert when a stock's overall strategy score falls this many points since the last check."),
+    # ---- step 6: guardrails + behavior guard
+    "satellite_max_pct": SettingSpec(default="20", low=0, high=50,
+        help="Core/satellite: single stocks (app picks) at most this % of your investments; the rest in index funds."),
+    "spike_pct": SettingSpec(default="10", low=2, high=50,
+        help="Behavior guard: approving a buy after a rise this big in 5 trading days (or a sell after a fall) forces a 24h wait."),
+    "fee_pct_tase": SettingSpec(default="0.1", low=0, high=5,
+        help="Your broker's fee on TASE trades, % of the trade. Placeholder until you set yours."),
+    "fee_min_tase": SettingSpec(default="0", low=0, high=500,
+        help="Your broker's minimum fee per TASE trade, ILS. Placeholder until you set yours."),
+    "fee_pct_us": SettingSpec(default="0.1", low=0, high=5,
+        help="Your broker's fee on US trades, % of the trade. Placeholder until you set yours."),
+    "fee_min_us": SettingSpec(default="0", low=0, high=100,
+        help="Your broker's minimum fee per US trade, USD. Placeholder until you set yours."),
+    "fx_spread_pct": SettingSpec(default="0.3", low=0, high=5,
+        help="Cost of converting ILS<->USD at your bank/broker, % (spread + commission). Placeholder until you set yours."),
 }
+FEE_KEYS = ("fee_pct_tase", "fee_min_tase", "fee_pct_us", "fee_min_us", "fx_spread_pct")
+CORE_KEY = "core_tickers"  # comma list of tickers you hold as index funds (core), e.g. "SPY, TCH-F1.TA"
 DEFAULT_SETTINGS = {k: v.default for k, v in SETTINGS.items()}
 STOP_PREFIX = "stop_loss:"  # per-stock stop price, e.g. stop_loss:TEVA.TA = 110 (ILS)
 
@@ -75,9 +92,16 @@ def set_user_setting(store: Store, key: str, value: str) -> str:
         store.set_setting(STOP_PREFIX + ticker, f"{price:g}")
         unit = "ILS (not agorot)" if ticker.endswith(".TA") else "USD"
         return f"Stop-loss for {ticker} set at {price:g} {unit}. The watcher alerts if the price falls to it - it never sells."
+    if key == CORE_KEY:
+        tickers = sorted({t.strip().upper() for t in value.replace(";", ",").split(",") if t.strip()})
+        if any(len(t) > 20 or " " in t for t in tickers):
+            raise JournalError("core_tickers is a comma list of tickers, e.g. 'SPY, IVV'.")
+        store.set_setting(CORE_KEY, ",".join(tickers))
+        return (f"Core (index fund) tickers: {', '.join(tickers) or 'none'}. Everything else you log counts as satellite."
+                if tickers else "Cleared core tickers: every logged holding now counts as satellite.")
     spec = SETTINGS.get(key)
     if spec is None:
-        known = ", ".join(SETTINGS) + f", {STOP_PREFIX}<TICKER>"
+        known = ", ".join(SETTINGS) + f", {CORE_KEY}, {STOP_PREFIX}<TICKER>"
         raise JournalError(f"Unknown setting '{key}'. Known: {known}.")
     num = _number(value, key)
     if not spec.low <= num <= spec.high:
@@ -106,12 +130,23 @@ def stop_prices(store: Store) -> dict[str, float]:
     return out
 
 
+def core_tickers(store: Store) -> list[str]:
+    raw = store.get_setting(CORE_KEY, "") or ""
+    return [t for t in raw.split(",") if t]
+
+
+def fees_are_placeholders(store: Store) -> bool:
+    return all(store.get_setting(k) is None for k in FEE_KEYS)
+
+
 def settings_markdown(store: Store) -> str:
     lines = ["| setting | value | default | what it does |", "|---|---|---|---|"]
     for k, spec in SETTINGS.items():
         lines.append(f"| {k} | {get_setting(store, k)} | {spec.default} | {spec.help} |")
     stops = stop_prices(store)
     lines.append("")
+    lines.append(f"Core (index fund) tickers: {', '.join(core_tickers(store)) or 'none set'} "
+                 f"(set with {CORE_KEY} = 'SPY, IVV'; everything else counts as satellite)")
     lines.append("Per-stock stop-loss prices: " + (", ".join(f"{t} {p:g}" for t, p in sorted(stops.items())) or "none set") +
                  f" (set with {STOP_PREFIX}<TICKER> = price; prices in ILS for .TA, USD for US)")
     return "\n".join(lines)
@@ -194,6 +229,11 @@ def list_picks(store: Store, status: str = "open") -> list[Pick]:
 def create_pick(store: Store, analysis, now: dt.datetime | None = None) -> tuple[Pick, bool]:
     """Record a pending pick from a StockAnalysis. Returns (pick, created). Refuses unless both
     layers pass. An already-open pick for the same ticker is returned instead of a duplicate."""
+    from oivey.money_health.gate import gate_block_message, gate_status  # local: gate imports nothing from here
+
+    gate = gate_status(store)
+    if not gate.passed:
+        raise JournalError(gate_block_message(gate))
     if not analysis.eligible_for_pick:
         raise JournalError(f"{analysis.ticker} can't be a pick: {analysis.verdict()}")
     existing = store.conn.execute(
@@ -224,8 +264,11 @@ def create_pick(store: Store, analysis, now: dt.datetime | None = None) -> tuple
 
 def decide(
     store: Store, pick_id: int, decision: Literal["approve", "reject", "wait"], reason: str,
-    now: dt.datetime | None = None,
+    now: dt.datetime | None = None, guard=None,
 ) -> Pick:
+    """Record the user's decision. `guard` (money_health.behavior.Guard for a buy) turns an
+    approve right after a spike into a forced 24h wait - unless this pick already sat through
+    a cooling-off that has ended."""
     now = now or utcnow()
     reason = (reason or "").strip()
     if len(reason) < 3:
@@ -238,6 +281,16 @@ def decide(
     if decision == "approve" and pick.status == "waiting" and pick.wait_until and now < pick.wait_until:
         raise JournalError(f"Pick #{pick_id} is cooling off until {pick.wait_until:%Y-%m-%d %H:%M} UTC. "
                            "You chose to wait - sleep on it. You can still reject now.")
+    if decision == "approve":
+        from oivey.money_health.gate import gate_block_message, gate_status
+
+        gate = gate_status(store)
+        if not gate.passed:
+            raise JournalError(gate_block_message(gate))
+    cooled = pick.status == "waiting" and pick.wait_until is not None and now >= pick.wait_until
+    if decision == "approve" and guard is not None and guard.triggered and not cooled:
+        decision = "wait"
+        reason = f"{reason} [auto 24h cooling-off: {guard.reason}]"
     with store.conn:
         store.conn.execute(
             "INSERT INTO decisions (pick_id, decision, reason, decided_at) VALUES (?,?,?,?)",

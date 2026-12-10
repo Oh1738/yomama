@@ -73,3 +73,12 @@ def healthy_financials(**overrides):
     return Financials(ticker="TEST", financial_currency="USD", price_currency="USD", annual=annual,
                       quarterly=[], dividends=divs, shares_outstanding=10.0, held_pct_institutions=0.5,
                       sector="Industrials", quote_type="EQUITY", source="test", fetched_at=NOW)
+
+
+def pass_gate(store):
+    """Answer the Money Health gate with healthy numbers so picks are allowed."""
+    from oivey.money_health.gate import save_answers
+
+    save_answers(store, monthly_expenses=10_000, emergency_fund=60_000, high_interest_debt=0,
+                 needed_within_5y=0, core_elsewhere=200_000, quiz=[3, 3, 3, 3, 3])
+    return store

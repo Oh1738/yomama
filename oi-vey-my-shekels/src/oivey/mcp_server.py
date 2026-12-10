@@ -31,6 +31,14 @@ from oivey.journal import (
     JournalError, create_pick, decide, decision_history, list_picks, set_user_setting, settings_markdown,
     watch_add, watch_remove, watchlist,
 )
+from oivey.analysis.crisis import load_crisis_card
+from oivey.money_health import behavior
+from oivey.money_health.gate import (
+    gate_block_message, gate_status, parse_quiz, quiz_markdown, save_answers,
+)
+from oivey.money_health.guardrails import limit_check, trade_cost
+from oivey.money_health.knowledge import sources_markdown
+from oivey.money_health.scoreboard import scoreboard
 from oivey.portfolio import log_trade, portfolio_view
 from oivey.strategies.analyze import DISCLAIMER, analyze_stock, sync_cards
 from oivey.strategies.cards import ALL_CARDS
@@ -171,6 +179,9 @@ def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPS
         """Picks in the journal as approval cards (score, why, red flags, suggested max size, cooling-off).
         'open' shows the ones waiting for the user's decision."""
         def go(md: MarketData) -> str:
+            gate = gate_status(md.store)
+            if not gate.passed and status in ("open", "pending", "waiting"):
+                return gate_block_message(gate) + "\n\n(Your decided picks stay visible: status 'approved', 'rejected' or 'all'.)"
             ps = list_picks(md.store, status)
             if response_format == "json":
                 return json.dumps([p.model_dump(mode="json") for p in ps])
@@ -205,16 +216,37 @@ def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPS
     ) -> str:
         """Record the USER's decision on a pick with their reason (decision journal). Only call this when
         the user has explicitly told you their decision - never decide for them. 'approve' does NOT buy:
-        the user places the order in his broker and then logs it with oivey_log_trade."""
+        the user places the order in his broker and then logs it with oivey_log_trade. Behavior guard:
+        approving right after the stock spiked turns into a forced 24h wait and shows the crisis card.
+        Approving needs the Money Health gate to pass."""
         def go(md: MarketData) -> str:
-            p = decide(md.store, pick_id, decision, reason)
+            guard, extra = None, ""
+            if decision == "approve":
+                from oivey.journal import get_pick
+
+                ticker_ = get_pick(md.store, pick_id).ticker
+                try:
+                    guard = behavior.check_move(md, ticker_, "buy")
+                except ProviderError as exc:
+                    extra = f"\n(Behavior guard couldn't check recent prices: {exc})"
+            p = decide(md.store, pick_id, decision, reason, guard=guard)
+            if decision == "approve" and p.status == "waiting" and guard is not None and guard.triggered:
+                crisis = ""
+                try:
+                    crisis = "\n\nBefore you decide again, look at how it behaved in past crises:\n" + \
+                        load_crisis_card(md, p.ticker).to_markdown()
+                except ProviderError:
+                    pass
+                return (f"NOT approved yet - behavior guard. {guard.reason}\nA 24h cooling-off started "
+                        f"(until {p.wait_until:%Y-%m-%d %H:%M} UTC). After it, approve again if you still want it."
+                        f"\nsource: {guard.source}{crisis}\n\n{p.to_markdown()}")
             hist = decision_history(md.store, pick_id)
             tail = {
                 "approve": "Approved in the journal. Nothing was bought. If you buy in your broker, log it with oivey_log_trade.",
                 "reject": "Rejected and journaled. The scoreboard will track how it does anyway - to test your gut.",
                 "wait": "Cooling off for 24h. Look at it again tomorrow.",
             }[decision]
-            return f"{p.to_markdown()}\n\nDecision history: {len(hist)} entr{'y' if len(hist) == 1 else 'ies'}. {tail}"
+            return f"{p.to_markdown()}\n\nDecision history: {len(hist)} entr{'y' if len(hist) == 1 else 'ies'}. {tail}{extra}"
         return state.run(go)
 
     @mcp.tool(name="oivey_log_trade", title="Log a trade you made in your broker", annotations=JOURNAL)
@@ -244,7 +276,12 @@ def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPS
             except ProviderError:
                 pass  # logging must work offline; the agorot check just gets skipped
             tid = log_trade(md.store, t, side, shares, price, fees=fees, traded_at=when, note=note, last_close=last)
-            return f"Logged trade #{tid}: {side} {shares:g} {t} at {price:g} (fees {fees:g}). Nothing was traded by the app.\n\n" + \
+            warn = ""
+            until = behavior.cooloff_until(md.store, t, side)
+            if until:
+                warn = (f"Heads-up: this {side} was during your cooling-off for {t} (until {until:%Y-%m-%d %H:%M} UTC). "
+                        "Logged anyway - the journal records what really happened. The scoreboard will show how it went.\n\n")
+            return warn + f"Logged trade #{tid}: {side} {shares:g} {t} at {price:g} (fees {fees:g}). Nothing was traded by the app.\n\n" + \
                 portfolio_view(md, md.store).to_markdown()
         return state.run(go)
 
@@ -290,6 +327,89 @@ def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPS
                 msg = set_user_setting(md.store, key, value) + "\n\n"
             return msg + settings_markdown(md.store)
         return state.run(go)
+
+    # ------------------------------------------------- step 6: money health
+    @mcp.tool(name="oivey_money_health", title="Money Health gate", annotations=JOURNAL)
+    def money_health(
+        action: Annotated[Literal["status", "answer", "quiz", "sources"],
+                          Field(description="'status' (default) shows the gate; 'answer' saves the fields given; "
+                                            "'quiz' shows the 5 risk questions; 'sources' lists the rules + links")] = "status",
+        monthly_expenses: Annotated[float | None, Field(ge=0, description="ILS per month")] = None,
+        emergency_fund: Annotated[float | None, Field(ge=0, description="ILS kept aside for emergencies (not in stocks)")] = None,
+        high_interest_debt: Annotated[float | None, Field(ge=0, description="ILS of credit card / overdraft (minus) / non-bank loans; 0 if none")] = None,
+        needed_within_5y: Annotated[float | None, Field(ge=0, description="ILS of the money to invest that may be needed within 5 years; 0 if none")] = None,
+        core_elsewhere: Annotated[float | None, Field(ge=0, description="ILS already in index funds / kupat gemel lehashkaa / hishtalmut")] = None,
+        quiz: Annotated[str | None, Field(pattern=r"^\s*[1-4](\s*,\s*[1-4]){4}\s*$", description="5 quiz answers 1-4, e.g. '3,2,3,3,3'")] = None,
+    ) -> str:
+        """The first screen, before any picks: emergency fund (>= 3 months), no high-interest debt, nothing
+        needed within ~5 years in stocks, and a 5-question risk quiz. If it fails it says what to fix first
+        and picks stay hidden. Answers stay on the user's PC. Only save answers the user gave you.
+        Sources: Investor.gov (SEC), Israel Securities Authority, Israel Tax Authority. Not financial advice."""
+        def go(md: MarketData) -> str:
+            if action == "quiz":
+                return quiz_markdown()
+            if action == "sources":
+                return "Rules the app uses, with sources (checked dates - rules change, open the links):\n" + sources_markdown()
+            if action == "answer":
+                fields = dict(monthly_expenses=monthly_expenses, emergency_fund=emergency_fund,
+                              high_interest_debt=high_interest_debt, needed_within_5y=needed_within_5y,
+                              core_elsewhere=core_elsewhere, quiz=parse_quiz(quiz) if quiz else None)
+                if all(v is None for v in fields.values()):
+                    raise ToolError("Give at least one answer, e.g. monthly_expenses=12000.")
+                save_answers(md.store, **fields)
+            return gate_status(md.store).to_markdown()
+        return state.run(go)
+
+    @mcp.tool(name="oivey_check_trade", title="Pre-trade check (cost, limits, cooling-off)", annotations=JOURNAL)
+    def check_trade(
+        ticker: Ticker,
+        side: Annotated[Literal["buy", "sell"], Field(description="What the user is THINKING of doing in his broker")],
+        shares: Annotated[float, Field(gt=0)],
+        price: Annotated[float, Field(gt=0, description="Expected price: ILS for .TA (not agorot), USD for US")],
+    ) -> str:
+        """Run BEFORE the user places an order in his broker. Shows the real cost (broker fee from his
+        settings, ILS/USD conversion at Yahoo's rate, and for sells an Israeli capital-gains tax estimate
+        at 25%), his limits after the trade (per-stock cap, core/satellite split), and the behavior guard:
+        a buy right after a spike or a sell right after a crash starts a 24h cooling-off and shows the
+        crisis report card first. It places no order - there is no order tool. Not financial advice."""
+        def go(md: MarketData) -> str:
+            t = normalize_ticker(ticker)
+            parts = []
+            gate = gate_status(md.store)
+            if not gate.passed and side == "buy":
+                parts.append("Money Health gate is " + gate.status + ": " + "; ".join(gate.fixes()))
+            cost = trade_cost(md, md.store, t, side, shares, price)
+            parts.append(cost.to_markdown())
+            parts.append(limit_check(md, md.store, t, side, cost.value_ils).to_markdown())
+            try:
+                g = behavior.check_move(md, t, side)
+            except ProviderError as exc:
+                g = None
+                parts.append(f"Behavior guard couldn't check recent prices: {exc}")
+            if g is not None and g.triggered and behavior.cooled_off_recently(md.store, t, side):
+                parts.append(f"## Behavior guard\n{g.reason} You already sat through a 24h cooling-off for this - your call.")
+            elif g is not None and g.triggered:
+                until = behavior.start_cooloff(md.store, t, side)
+                crisis = ""
+                try:
+                    crisis = "\n\n" + load_crisis_card(md, t).to_markdown()
+                except ProviderError:
+                    pass
+                parts.append(f"## Behavior guard: COOLING-OFF until {until:%Y-%m-%d %H:%M} UTC\n{g.reason}\n"
+                             f"Sleep on it, look at the crisis card, then decide. (source: {g.source}){crisis}")
+            elif g is not None:
+                parts.append(f"## Behavior guard\nOK - {g.reason}.")
+            parts.append(f"_{DISCLAIMER} You place any order yourself in your broker, then log it with oivey_log_trade._")
+            return "\n\n".join(parts)
+        return state.run(go)
+
+    @mcp.tool(name="oivey_scoreboard", title="Scoreboard: approved vs rejected vs the index", annotations=READ)
+    def scoreboard_tool(response_format: Fmt = "markdown") -> str:
+        """Every pick the user approved AND rejected, and how each did vs the index (TA-125 / S&P 500)
+        since the decision day. Shows whether the app's picks and the user's gut add value, plus a live
+        record per strategy card. Price return; small samples are mostly luck. Not financial advice."""
+        sb = state.run(lambda md: scoreboard(md))
+        return sb.model_dump_json() if response_format == "json" else sb.to_markdown()
 
     @mcp.tool(name="oivey_alerts", title="Recent watcher alerts", annotations=READ_LOCAL)
     def alerts_tool(

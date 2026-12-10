@@ -3,7 +3,7 @@ import datetime as dt
 import pytest
 
 from conftest import NOW, FakeProvider
-from helpers import healthy_financials, snapshot
+from helpers import pass_gate, healthy_financials, snapshot
 from oivey.analysis.metrics import compute_metrics
 from oivey.analysis.red_flags import scan
 from oivey.data.providers.base import NewsItem, StatementPeriod
@@ -66,6 +66,7 @@ def eligible_analysis():
 
 
 def test_pick_lifecycle_wait_blocks_approve_then_reject(store):
+    pass_gate(store)
     a = eligible_analysis()
     p, created = create_pick(store, a, now=NOW)
     assert created and p.status == "pending"
@@ -87,6 +88,7 @@ def test_pick_lifecycle_wait_blocks_approve_then_reject(store):
 
 
 def test_pick_refused_when_layers_fail(store):
+    pass_gate(store)
     fin = healthy_financials()
     fin.annual[0].values.update(net_income=-20.0)
     a = analyze_snapshot(snapshot(fin))
@@ -95,6 +97,7 @@ def test_pick_refused_when_layers_fail(store):
 
 
 def test_approval_card_content(store):
+    pass_gate(store)
     p, _ = create_pick(store, eligible_analysis(), now=NOW)
     text = p.to_markdown(now=NOW)
     assert "APPROVE / REJECT / WAIT 24H" in text and "Approving does NOT buy" in text

@@ -7,7 +7,7 @@ import pytest
 from mcp import Client
 
 from conftest import FakeProvider
-from helpers import healthy_financials
+from helpers import healthy_financials, pass_gate
 from oivey.data.providers.base import ProviderError
 from oivey.data.service import MarketData
 from oivey.data.store import Store
@@ -24,7 +24,7 @@ class FinProvider(FakeProvider):
 
 
 def make_md():
-    return MarketData(Store(":memory:"), FinProvider())
+    return MarketData(pass_gate(Store(":memory:")), FinProvider())
 
 
 def run(coro):
@@ -54,13 +54,15 @@ def test_tool_list_meets_hard_rules():
             return (await c.list_tools()).tools
     tools = run(go())
     names = {t.name for t in tools}
-    assert len(tools) == 13 and all(n.startswith("oivey_") for n in names)
+    assert len(tools) == 16 and all(n.startswith("oivey_") for n in names)
     # Hard rule 1: nothing that could place an order
     assert not any(w in n for n in names for w in ("order", "buy", "execute", "place"))
     writers = {t.name for t in tools if not t.annotations.read_only_hint}
-    assert writers == {"oivey_create_pick", "oivey_log_decision", "oivey_log_trade", "oivey_watchlist", "oivey_settings"}
+    assert writers == {"oivey_create_pick", "oivey_log_decision", "oivey_log_trade", "oivey_watchlist", "oivey_settings",
+                       "oivey_money_health", "oivey_check_trade"}
     assert all(t.annotations.destructive_hint is False for t in tools)
-    for n in ("oivey_get_quote", "oivey_analyze_stock", "oivey_create_pick", "oivey_explain_move"):
+    for n in ("oivey_get_quote", "oivey_analyze_stock", "oivey_create_pick", "oivey_explain_move",
+              "oivey_money_health", "oivey_check_trade", "oivey_scoreboard"):
         desc = next(t.description for t in tools if t.name == n)
         assert "Not financial advice" in desc
 
@@ -161,3 +163,37 @@ def test_explain_move_tool_validates_dates():
     assert future.is_error and "future" in text(future)
     data = json.loads(text(ok))
     assert data["ticker"] == "AAPL" and data["benchmark"] == "^GSPC" and len(data["moves"]) == 1
+
+
+def test_money_health_flow_blocks_then_allows_picks():
+    srv = create_server(lambda: MarketData(Store(":memory:"), FinProvider()))
+    status, blocked, quiz, partial, done, picks, src = [text(r) for r in run(session(srv, [
+        ("oivey_money_health", {}),
+        ("oivey_create_pick", {"ticker": "AAPL"}),
+        ("oivey_money_health", {"action": "quiz"}),
+        ("oivey_money_health", {"action": "answer", "monthly_expenses": 10000, "emergency_fund": 50000}),
+        ("oivey_money_health", {"action": "answer", "high_interest_debt": 0, "needed_within_5y": 0, "quiz": "3, 3,3,3,3"}),
+        ("oivey_list_picks", {}),
+        ("oivey_money_health", {"action": "sources"}),
+    ]))]
+    assert "INCOMPLETE" in status and "Fix these first" in status
+    assert "Money Health gate is INCOMPLETE" in blocked
+    assert "(4) buy more" in quiz
+    assert "INCOMPLETE" in partial and "5.0 months" in partial
+    assert "Money Health: PASS" in done
+    assert "No open picks" in picks
+    assert "gov.il" in src and "investor.gov" in src and "checked 2026-12-10" in src
+
+
+def test_check_trade_and_scoreboard_tools():
+    srv = create_server(make_md)
+    trade, sb, bad = run(session(srv, [
+        ("oivey_check_trade", {"ticker": "TEVA.TA", "side": "buy", "shares": 10, "price": 120}),
+        ("oivey_scoreboard", {}),
+        ("oivey_money_health", {"action": "answer"}),
+    ]))
+    t = text(trade)
+    assert "Real cost of BUY 10 TEVA.TA" in t and "Your limits after this trade" in t and "Behavior guard" in t
+    assert "PLACEHOLDER" in t and "place any order yourself" in t
+    assert "No decided picks" in text(sb)
+    assert bad.is_error and "at least one answer" in text(bad)
