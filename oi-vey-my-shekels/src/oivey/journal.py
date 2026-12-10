@@ -17,15 +17,104 @@ from oivey.data.providers.base import utcnow
 from oivey.data.store import Store, _iso, _parse_ts
 
 WAIT = dt.timedelta(hours=24)
-DEFAULT_SETTINGS = {"max_position_pct": "8"}
 
 
 class JournalError(ValueError):
     """User-facing: the message says what to do."""
 
 
+class SettingSpec(BaseModel):
+    default: str
+    low: float
+    high: float
+    help: str
+
+
+# The knobs the user can turn (via oivey_settings or `oivey-watch --set key=value`).
+SETTINGS: dict[str, SettingSpec] = {
+    "max_position_pct": SettingSpec(default="8", low=0.5, high=100,
+        help="Per-stock cap, % of your portfolio. The watcher warns near (90% of it) and over it."),
+    "move_alert_pct": SettingSpec(default="5", low=0.5, high=50,
+        help="Alert when a stock moves more than this % today (again at 2x, 3x...)."),
+    "stop_loss_pct": SettingSpec(default="15", low=0, high=90,
+        help="Default stop-loss: alert when a holding is this % below your average cost. 0 = off."),
+    "score_drop_points": SettingSpec(default="10", low=1, high=100,
+        help="Alert when a stock's overall strategy score falls this many points since the last check."),
+}
+DEFAULT_SETTINGS = {k: v.default for k, v in SETTINGS.items()}
+STOP_PREFIX = "stop_loss:"  # per-stock stop price, e.g. stop_loss:TEVA.TA = 110 (ILS)
+
+
 def get_setting(store: Store, key: str) -> str:
     return store.get_setting(key, DEFAULT_SETTINGS.get(key)) or ""
+
+
+def get_float_setting(store: Store, key: str) -> float:
+    raw = get_setting(store, key)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(SETTINGS[key].default)  # a hand-edited bad value shouldn't kill the watcher
+
+
+def set_user_setting(store: Store, key: str, value: str) -> str:
+    """Validate and store one setting. Returns a one-line confirmation."""
+    key = key.strip()
+    value = value.strip()
+    if key.lower().startswith(STOP_PREFIX):
+        ticker = key[len(STOP_PREFIX):].strip().upper()
+        if not ticker:
+            raise JournalError("Say which stock: stop_loss:TEVA.TA = 110")
+        if value.lower() in ("", "off", "none", "0"):
+            with store.conn:
+                store.conn.execute("DELETE FROM settings WHERE key=?", (STOP_PREFIX + ticker,))
+            return f"Removed the stop-loss price for {ticker} (the default % below cost still applies)."
+        price = _number(value, key)
+        if price <= 0:
+            raise JournalError("A stop-loss price must be above 0.")
+        store.set_setting(STOP_PREFIX + ticker, f"{price:g}")
+        unit = "ILS (not agorot)" if ticker.endswith(".TA") else "USD"
+        return f"Stop-loss for {ticker} set at {price:g} {unit}. The watcher alerts if the price falls to it - it never sells."
+    spec = SETTINGS.get(key)
+    if spec is None:
+        known = ", ".join(SETTINGS) + f", {STOP_PREFIX}<TICKER>"
+        raise JournalError(f"Unknown setting '{key}'. Known: {known}.")
+    num = _number(value, key)
+    if not spec.low <= num <= spec.high:
+        raise JournalError(f"{key} must be between {spec.low:g} and {spec.high:g}.")
+    store.set_setting(key, f"{num:g}")
+    return f"{key} = {num:g}. {spec.help}"
+
+
+def _number(value: str, key: str) -> float:
+    try:
+        num = float(value.replace("%", "").replace(",", ""))
+    except ValueError:
+        raise JournalError(f"{key} needs a number, got '{value}'.") from None
+    if num != num or num in (float("inf"), float("-inf")):
+        raise JournalError(f"{key} needs a real number.")
+    return num
+
+
+def stop_prices(store: Store) -> dict[str, float]:
+    out = {}
+    for r in store.conn.execute("SELECT key, value FROM settings WHERE key LIKE ?", (STOP_PREFIX + "%",)):
+        try:
+            out[r[0][len(STOP_PREFIX):]] = float(r[1])
+        except ValueError:
+            continue
+    return out
+
+
+def settings_markdown(store: Store) -> str:
+    lines = ["| setting | value | default | what it does |", "|---|---|---|---|"]
+    for k, spec in SETTINGS.items():
+        lines.append(f"| {k} | {get_setting(store, k)} | {spec.default} | {spec.help} |")
+    stops = stop_prices(store)
+    lines.append("")
+    lines.append("Per-stock stop-loss prices: " + (", ".join(f"{t} {p:g}" for t, p in sorted(stops.items())) or "none set") +
+                 f" (set with {STOP_PREFIX}<TICKER> = price; prices in ILS for .TA, USD for US)")
+    return "\n".join(lines)
 
 
 class Pick(BaseModel):

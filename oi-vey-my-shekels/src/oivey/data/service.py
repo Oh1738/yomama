@@ -253,6 +253,13 @@ class MarketData:
             raise last_error
         return []
 
+    # -------------------------------------------------------------- earnings
+    def get_earnings_dates(self, ticker: str) -> list[dt.date]:
+        getter = getattr(self.history_provider, "get_earnings_dates", None)
+        if getter is None:
+            return []
+        return getter(normalize_ticker(ticker))
+
     # -------------------------------------------------------------------- fx
     def get_fx_rate(
         self, base: str, quote: str, on: dt.date | None = None, now: dt.datetime | None = None

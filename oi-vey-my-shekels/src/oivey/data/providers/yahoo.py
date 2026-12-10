@@ -129,6 +129,31 @@ def _total_shares(info: dict) -> float | None:
     return max(vals) if vals else None
 
 
+def _first_key(mapping: Any, *keys: str) -> Any:
+    """First non-missing value; yfinance's FastInfo raises KeyError/AttributeError on unknown keys."""
+    for key in keys:
+        try:
+            value = mapping[key]
+        except (KeyError, AttributeError, TypeError):
+            continue
+        if value is not None:
+            return value
+    return None
+
+
+def _market_time(t: Any) -> dt.datetime | None:
+    """regularMarketTime from the chart metadata (already loaded by fast_info), as UTC."""
+    try:
+        raw = t.history_metadata.get("regularMarketTime")
+    except Exception:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return dt.datetime.fromtimestamp(raw, dt.timezone.utc)
+    if isinstance(raw, dt.datetime):
+        return (raw if raw.tzinfo else raw.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc)
+    return None
+
+
 def _guess_currency(ticker: str) -> str | None:
     """Last-resort fallback only when Yahoo did not tell us the currency."""
     if ticker.upper().endswith(".TA"):
@@ -253,9 +278,14 @@ class YahooProvider(PriceProvider):
         t = self._ticker_factory(ticker)
         try:
             fi = t.fast_info
-            price = _num(fi["last_price"])
-            prev = _num(fi["previous_close"])
-            raw_currency = fi["currency"] or _guess_currency(ticker)
+            price = _num(_first_key(fi, "last_price", "lastPrice"))
+            # fast_info.previous_close is NOT yesterday's close for US stocks (it came out 348.90
+            # for AAPL when the real previous close was 354.05, flipping -0.5% into +1.0%).
+            # regularMarketPreviousClose matches the exchange's close, so prefer it.
+            prev = _num(_first_key(fi, "regular_market_previous_close", "regularMarketPreviousClose"))
+            if prev is None:
+                prev = _num(_first_key(fi, "previous_close", "previousClose"))
+            raw_currency = _first_key(fi, "currency") or _guess_currency(ticker)
         except Exception as exc:
             raise ProviderError(
                 f"Yahoo quote failed for {ticker}: {exc}. Check the ticker or try again later."
@@ -272,7 +302,7 @@ class YahooProvider(PriceProvider):
             previous_close=prev_main,
             change_pct=change,
             currency=currency,
-            quote_time=None,  # fast_info has no trade timestamp; Yahoo is ~15-20 min delayed
+            quote_time=_market_time(t),  # when the exchange printed it - Yahoo is ~15-20 min delayed
             source=SOURCE,
             fetched_at=utcnow(),
         )
@@ -345,6 +375,25 @@ class YahooProvider(PriceProvider):
         if not out:
             raise NoDataError(f"Yahoo has no fundamentals for {ticker}.")
         return out
+
+    # --------------------------------------------------------------- earnings
+    def get_earnings_dates(self, ticker: str) -> list[dt.date]:
+        """Upcoming earnings date(s) from Yahoo's calendar (TASE included). [] when unknown."""
+        t = self._ticker_factory(ticker)
+        try:
+            cal = t.calendar or {}
+        except Exception as exc:
+            raise ProviderError(f"Yahoo calendar failed for {ticker}: {exc}") from exc
+        raw = cal.get("Earnings Date") if isinstance(cal, dict) else None
+        if raw is None:
+            return []
+        out = []
+        for d in raw if isinstance(raw, (list, tuple)) else [raw]:
+            if isinstance(d, dt.datetime):
+                d = d.date()
+            if isinstance(d, dt.date):
+                out.append(d)
+        return sorted(set(out))
 
     # ------------------------------------------------------------------- news
     def get_company_news(self, ticker: str, start: dt.date, end: dt.date) -> list[NewsItem]:

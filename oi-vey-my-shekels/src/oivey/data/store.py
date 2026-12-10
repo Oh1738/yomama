@@ -146,6 +146,12 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- "this once-a-day/once-an-hour check already ran" markers for the watcher
+CREATE TABLE IF NOT EXISTS watcher_marks (
+    key TEXT PRIMARY KEY,
+    at TEXT NOT NULL
+);
 """
 
 
@@ -181,10 +187,15 @@ class Store:
         for table, col, decl in [
             ("picks", "details_json", "TEXT"),
             ("picks", "wait_until", "TEXT"),
+            ("alerts", "dedupe_key", "TEXT"),
+            ("alerts", "sent_at", "TEXT"),
+            ("alerts", "last_error", "TEXT"),
         ]:
             cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        # One alert per situation: the watcher runs every 5 minutes and must not repeat itself.
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS alerts_dedupe ON alerts(dedupe_key)")
 
     def close(self) -> None:
         self.conn.close()
@@ -310,4 +321,48 @@ class Store:
                 "INSERT INTO settings (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, value),
+            )
+
+    # ---------------------------------------------------------------- alerts
+    def add_alert(self, key: str, ticker: str | None, trigger: str, message: str, now: dt.datetime) -> bool:
+        """Queue an alert; False if one with the same dedupe key already exists (sent or not)."""
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO alerts (dedupe_key, ticker, trigger, message, created_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(dedupe_key) DO NOTHING",
+                (key, ticker, trigger, message, _iso(now)),
+            )
+        return cur.rowcount == 1
+
+    def alert_exists(self, key: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM alerts WHERE dedupe_key=?", (key,)).fetchone() is not None
+
+    def pending_alerts(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM alerts WHERE sent_via IS NULL ORDER BY id")]
+
+    def mark_alert(self, alert_id: int, sent_via: str | None, now: dt.datetime, error: str | None = None) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE alerts SET sent_via=?, sent_at=?, last_error=? WHERE id=?",
+                (sent_via, _iso(now) if sent_via else None, error, alert_id),
+            )
+
+    def recent_alerts(self, limit: int = 20) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def alerts_since(self, since: dt.datetime) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM alerts WHERE created_at >= ? ORDER BY id", (_iso(since),))]
+
+    # ----------------------------------------------------------- watcher marks
+    def has_mark(self, key: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM watcher_marks WHERE key=?", (key,)).fetchone() is not None
+
+    def set_mark(self, key: str, now: dt.datetime) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO watcher_marks (key, at) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET at=excluded.at",
+                (key, _iso(now)),
             )

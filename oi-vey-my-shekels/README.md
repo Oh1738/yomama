@@ -98,6 +98,8 @@ Tools (all names start with `oivey_`):
 | `oivey_log_decision` | your approve / reject / wait-24h + reason | journal |
 | `oivey_log_trade` | a trade YOU already placed in your broker (rejects agorot typos) | journal |
 | `oivey_watchlist` | list / add / remove | journal |
+| `oivey_settings` | alert thresholds, per-stock cap, stop-loss prices | settings |
+| `oivey_alerts` | what the watcher sent and whether it reached Telegram | no |
 
 There is **no** tool that places an order. "Approve" only writes to your journal.
 Coming later: explain a price move (step 5), money-health status (step 6).
@@ -105,6 +107,67 @@ Coming later: explain a price move (step 5), money-health status (step 6).
 Logs go to Claude Desktop's MCP log (`%APPDATA%\Claude\logs\mcp-server-oivey.log`) if something
 goes wrong. Debug outside Claude with the MCP Inspector: `npx @modelcontextprotocol/inspector`
 then command = your venv python, args = `-m oivey.mcp_server`.
+
+## Step 4 — the watcher (Telegram alerts, market hours only)
+
+**Simple version:** a small job runs every 5 minutes in the background. If TASE or the US market
+is open, it checks your holdings and watchlist and messages you on Telegram only when something
+happens. When the markets are closed it does nothing. After the last market closes you get one
+short daily summary. It never buys or sells.
+
+### 1. Make a Telegram bot (2 minutes, once)
+1. In Telegram, open **@BotFather** → send `/newbot` → pick a name → it gives you a token like
+   `123456:ABC...`. Put it in `.env` as `TELEGRAM_BOT_TOKEN=...`.
+2. Open your new bot and press **Start** (or send "hi").
+3. Get your chat id and put it in `.env` as `TELEGRAM_CHAT_ID=...`:
+   ```powershell
+   .venv\Scripts\oivey-watch --find-chat-id
+   ```
+4. Test it - you should get a message within seconds:
+   ```powershell
+   .venv\Scripts\oivey-watch --test-alert
+   ```
+Optional: `OIVEY_DESKTOP_NOTIFY=1` in `.env` also pops up a Windows notification (uses Windows
+PowerShell's built-in notification API).
+
+### 2. Install it in Task Scheduler
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-watcher.ps1
+```
+It runs `pythonw -m oivey.watcher` every 5 minutes while you're logged in (no console window).
+Remove it with `scripts\uninstall-watcher.ps1`. Log: `data\watcher.log`. Rather keep a window
+open? `oivey-watch --loop` does the same thing in the foreground.
+
+### What it alerts on
+| trigger | when | setting (default) |
+|---|---|---|
+| big move | a stock moved more than X% today; again at 2X, 3X… (shows the index's move too) | `move_alert_pct` (5) |
+| stop-loss | a holding is X% below your average cost, or at your own stop price | `stop_loss_pct` (15), `stop_loss:TEVA.TA` |
+| score drop | overall strategy score fell N points since the last check (daily) | `score_drop_points` (10) |
+| red flag | a new high-severity red flag (daily) | - |
+| earnings | report today or next trading day (Yahoo calendar, daily) | - |
+| news | new headline with lawsuit/probe/downgrade-type words (hourly, keyword match only) | - |
+| cap | a holding is near (90%) or over your per-stock cap | `max_position_pct` (8) |
+
+Each alert is sent once per situation (no spam every 5 minutes) and says where its numbers
+come from and when. If Telegram is down, alerts are retried for 6 hours, then dropped. Old news
+is never sent late.
+
+Change settings from Claude (*"set my move alert to 4%"*, *"stop-loss on TEVA.TA at 110"*) or:
+```powershell
+.venv\Scripts\oivey-watch --set move_alert_pct=4 --set stop_loss:TEVA.TA=110
+.venv\Scripts\oivey-watch --status      # markets now, what's watched, settings, recent alerts
+.venv\Scripts\oivey-watch --force --dry-run   # check now even if closed; show, don't send
+```
+
+**Detailed version - market hours:**
+- **TASE** (Monday-Friday since 5 Jan 2026): Mon-Thu 09:59-17:25, Fri 09:59-13:50, Israel time.
+- **US**: 09:30-16:00 New York time, with NYSE holidays and 13:00 early closes computed from NYSE's rules.
+- The watcher keeps checking for 20 minutes after the close, because free data is ~15-20 min late.
+- TASE holidays follow the Hebrew calendar and public lists disagree, so they're not hardcoded.
+  Instead the watcher only checks a market once its index (TA-125 / S&P 500) has a bar for
+  today. On a holiday it stays quiet, and it's also quiet for the first few minutes of each session.
+- Only TASE (`.TA`) and US stocks are watched.
 
 ## Tests (offline)
 

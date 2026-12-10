@@ -54,11 +54,11 @@ def test_tool_list_meets_hard_rules():
             return (await c.list_tools()).tools
     tools = run(go())
     names = {t.name for t in tools}
-    assert len(tools) == 10 and all(n.startswith("oivey_") for n in names)
+    assert len(tools) == 12 and all(n.startswith("oivey_") for n in names)
     # Hard rule 1: nothing that could place an order
     assert not any(w in n for n in names for w in ("order", "buy", "execute", "place"))
     writers = {t.name for t in tools if not t.annotations.read_only_hint}
-    assert writers == {"oivey_create_pick", "oivey_log_decision", "oivey_log_trade", "oivey_watchlist"}
+    assert writers == {"oivey_create_pick", "oivey_log_decision", "oivey_log_trade", "oivey_watchlist", "oivey_settings"}
     assert all(t.annotations.destructive_hint is False for t in tools)
     for n in ("oivey_get_quote", "oivey_analyze_stock", "oivey_create_pick"):
         desc = next(t.description for t in tools if t.name == n)
@@ -132,3 +132,19 @@ def test_provider_errors_become_actionable_tool_errors():
     srv = create_server(lambda: MarketData(Store(":memory:"), Down()))
     (r,) = run(session(srv, [("oivey_analyze_stock", {"ticker": "AAPL"})]))
     assert r.is_error and "try again in a few minutes" in text(r)
+
+
+def test_settings_and_alerts_tools():
+    srv = create_server(make_md)
+    listed, changed, stop, bad, alerts = run(session(srv, [
+        ("oivey_settings", {}),
+        ("oivey_settings", {"action": "set", "key": "move_alert_pct", "value": "4"}),
+        ("oivey_settings", {"action": "set", "key": "stop_loss:teva.ta", "value": "110"}),
+        ("oivey_settings", {"action": "set", "key": "move_alert_pct", "value": "500"}),
+        ("oivey_alerts", {}),
+    ]))
+    assert "| move_alert_pct | 5 |" in text(listed)
+    assert "move_alert_pct = 4" in text(changed) and "| move_alert_pct | 4 |" in text(changed)
+    assert "TEVA.TA set at 110 ILS" in text(stop) and "never sells" in text(stop)
+    assert bad.is_error and "between 0.5 and 50" in text(bad)
+    assert "No alerts yet" in text(alerts) and "Markets now:" in text(alerts)

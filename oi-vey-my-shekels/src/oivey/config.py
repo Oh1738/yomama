@@ -26,6 +26,7 @@ class Settings:
     telegram_bot_token: str | None
     telegram_chat_id: str | None
     db_path: Path
+    desktop_notify: bool = False
 
 
 def load_settings(env_file: Path | None = None) -> Settings:
@@ -41,4 +42,5 @@ def load_settings(env_file: Path | None = None) -> Settings:
         telegram_bot_token=_get("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id=_get("TELEGRAM_CHAT_ID"),
         db_path=Path(db) if db else DEFAULT_DB_PATH,
+        desktop_notify=(_get("OIVEY_DESKTOP_NOTIFY") or "").lower() in ("1", "true", "yes", "on"),
     )

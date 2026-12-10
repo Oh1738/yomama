@@ -25,7 +25,11 @@ from oivey.analysis.benchmark import compare
 from oivey.analysis.snapshot import benchmark_for
 from oivey.data.providers.base import ProviderError
 from oivey.data.service import MarketData, build_market_data, normalize_ticker
-from oivey.journal import JournalError, create_pick, decide, decision_history, list_picks, watch_add, watch_remove, watchlist
+from oivey import market_hours
+from oivey.journal import (
+    JournalError, create_pick, decide, decision_history, list_picks, set_user_setting, settings_markdown,
+    watch_add, watch_remove, watchlist,
+)
 from oivey.portfolio import log_trade, portfolio_view
 from oivey.strategies.analyze import DISCLAIMER, analyze_stock, sync_cards
 from oivey.strategies.cards import ALL_CARDS
@@ -237,6 +241,43 @@ def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPS
             rows = watchlist(md.store)
             body = "\n".join(f"- {r['ticker']}" + (f": {r['note']}" if r["note"] else "") for r in rows) or "(empty)"
             return f"{msg}\nWatchlist:\n{body}".strip()
+        return state.run(go)
+
+
+    @mcp.tool(name="oivey_settings", title="View / change alert settings", annotations=JOURNAL)
+    def settings_tool(
+        action: Annotated[Literal["list", "set"], Field(description="'list' (default) changes nothing")] = "list",
+        key: Annotated[str | None, Field(max_length=40, description="e.g. 'move_alert_pct', 'max_position_pct', "
+                                         "'stop_loss_pct', 'score_drop_points', or 'stop_loss:TEVA.TA'")] = None,
+        value: Annotated[str | None, Field(max_length=20, description="number; for stop_loss:<TICKER> a price "
+                                           "(ILS for .TA, USD for US) or 'off'")] = None,
+    ) -> str:
+        """Show or change the watcher's thresholds and stop-losses and the per-stock cap. Only call 'set'
+        when the user asked for that change. Stop-losses only ALERT - nothing is ever sold."""
+        def go(md: MarketData) -> str:
+            msg = ""
+            if action == "set":
+                if not key or value is None:
+                    raise ToolError("Give both key and value, e.g. key='move_alert_pct', value='4'.")
+                msg = set_user_setting(md.store, key, value) + "\n\n"
+            return msg + settings_markdown(md.store)
+        return state.run(go)
+
+    @mcp.tool(name="oivey_alerts", title="Recent watcher alerts", annotations=READ_LOCAL)
+    def alerts_tool(
+        limit: Annotated[int, Field(ge=1, le=100, description="How many, newest first")] = 20,
+    ) -> str:
+        """Alerts the background watcher raised (moves, stop-losses, score drops, red flags, earnings,
+        news, cap) and whether they reached Telegram, plus whether markets are open now."""
+        def go(md: MarketData) -> str:
+            rows = md.store.recent_alerts(limit)
+            lines = [f"Markets now: {market_hours.status_line(dt.datetime.now(dt.timezone.utc))}", ""]
+            if not rows:
+                lines.append("No alerts yet. The watcher runs from Windows Task Scheduler (see README, step 4).")
+            for r in rows:
+                status = r["sent_via"] or ("failed: " + r["last_error"] if r["last_error"] else "queued")
+                lines.append(f"- {r['created_at'][:16]} UTC [{r['trigger']}] {r['message']}  \n  _delivery: {status}_")
+            return "\n".join(lines)
         return state.run(go)
 
     return mcp

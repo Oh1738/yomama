@@ -10,6 +10,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "requests>=2.31",
     "mcp>=2.3,<3",  # v2 SDK: FastMCP is now MCPServer
+    "tzdata>=2024.1",  # Windows has no system time-zone database for zoneinfo
 ]
 
 [project.optional-dependencies]
@@ -19,6 +20,7 @@ dev = ["pytest>=8"]
 oivey-fetch = "oivey.data.check:main"
 oivey-analyze = "oivey.strategies.cli:main"
 oivey-mcp = "oivey.mcp_server:main"
+oivey-watch = "oivey.watcher:main"
 
 [build-system]
 requires = ["setuptools>=68"]

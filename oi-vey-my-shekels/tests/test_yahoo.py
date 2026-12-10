@@ -96,6 +96,20 @@ def test_quote_tase_converted():
     assert math.isclose(q.change_pct, 2.5)
 
 
+def test_quote_prefers_regular_market_previous_close_and_has_time():
+    # Real AAPL numbers from 2026-12-10: fast_info.previous_close was stale (348.90).
+    fake = FakeYfTicker(
+        make_df(TASE_ROWS), currency="USD",
+        fast_info={"last_price": 352.27, "previous_close": 348.9,
+                   "regular_market_previous_close": 354.05, "currency": "USD"},
+    )
+    fake.history_metadata = {"currency": "USD", "regularMarketTime": 1765314001}
+    q = YahooProvider(lambda t: fake).get_quote("AAPL")
+    assert math.isclose(q.previous_close, 354.05)
+    assert q.change_pct < 0 and round(q.change_pct, 2) == -0.50
+    assert q.quote_time == dt.datetime.fromtimestamp(1765314001, dt.timezone.utc)
+
+
 def test_fundamentals_only_ratio_fields_and_nan_dropped():
     fake = FakeYfTicker(
         make_df(TASE_ROWS), currency="USD",
