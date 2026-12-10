@@ -1,15 +1,13 @@
-import datetime as dt
 import json
 from pathlib import Path
 
 import pytest
 
-from conftest import NOW
 from helpers import healthy_financials, snapshot
 from oivey.analysis.metrics import Metric, compute_metrics
 from oivey.analysis.snapshot import StockSnapshot, benchmark_for
 from oivey.strategies.analyze import analyze_snapshot, overall, save_scores, sync_cards
-from oivey.strategies.base import CardResult, Evidence, Rule, StrategyCard
+from oivey.strategies.base import CardResult, Rule, StrategyCard
 from oivey.strategies.cards import ALL_CARDS, CARDS_BY_ID
 
 FIXTURES = Path(__file__).parent / "fixtures"

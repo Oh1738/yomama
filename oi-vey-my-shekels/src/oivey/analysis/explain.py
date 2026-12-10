@@ -17,7 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from oivey.analysis.abnormal import Move, daily_moves, find_abnormal_moves, move_on
+from oivey.analysis.abnormal import Move, find_abnormal_moves, move_on
 from oivey.analysis.events import EventsFileError, WorldEvent, sync_world_events, world_events_for
 from oivey.analysis.snapshot import TA125, benchmark_for
 from oivey.data.providers.base import CompanyEvent, NewsItem, ProviderError, utcnow

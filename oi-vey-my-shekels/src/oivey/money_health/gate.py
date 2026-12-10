@@ -12,7 +12,6 @@ Answers are stored locally (settings table), never sent anywhere.
 from __future__ import annotations
 
 import datetime as dt
-import json
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator

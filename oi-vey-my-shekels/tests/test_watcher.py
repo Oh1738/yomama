@@ -159,6 +159,16 @@ def test_cap_alerts(setup):
     assert len(cap) == 1 and "100.0% of your portfolio - OVER your 8% cap" in cap[0].text
 
 
+def test_core_index_fund_is_exempt_from_cap(setup):
+    """An index fund marked core can be 100% of what's logged without 'OVER your cap' alerts."""
+    md, mk, _ = setup
+    log_trade(md.store, "TEVA.TA", "buy", 10, 100.0, traded_at=BOUGHT)
+    set_user_setting(md.store, "core_tickers", "TEVA.TA")
+    r = watcher.run_once(md, [Inbox()], now=NOW)
+    assert not [a for a in r.new_alerts if a.trigger == "cap"]
+    assert md.store.get_mark(watcher.LAST_RUN_MARK) == NOW  # the dashboard's "last check"
+
+
 def test_daily_checks_score_drop_red_flag_earnings(setup, monkeypatch):
     md, mk, calls = setup
     watch_add(md.store, "TEVA.TA")

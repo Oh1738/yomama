@@ -28,7 +28,7 @@ from oivey.data.providers.base import ProviderError
 from oivey.data.service import MarketData, build_market_data, normalize_ticker
 from oivey import market_hours
 from oivey.journal import (
-    JournalError, create_pick, decide, decision_history, list_picks, set_user_setting, settings_markdown,
+    JournalError, create_pick, decision_history, list_picks, set_user_setting, settings_markdown,
     watch_add, watch_remove, watchlist,
 )
 from oivey.analysis.crisis import load_crisis_card
@@ -220,23 +220,12 @@ def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPS
         approving right after the stock spiked turns into a forced 24h wait and shows the crisis card.
         Approving needs the Money Health gate to pass."""
         def go(md: MarketData) -> str:
-            guard, extra = None, ""
-            if decision == "approve":
-                from oivey.journal import get_pick
-
-                ticker_ = get_pick(md.store, pick_id).ticker
-                try:
-                    guard = behavior.check_move(md, ticker_, "buy")
-                except ProviderError as exc:
-                    extra = f"\n(Behavior guard couldn't check recent prices: {exc})"
-            p = decide(md.store, pick_id, decision, reason, guard=guard)
-            if decision == "approve" and p.status == "waiting" and guard is not None and guard.triggered:
-                crisis = ""
-                try:
-                    crisis = "\n\nBefore you decide again, look at how it behaved in past crises:\n" + \
-                        load_crisis_card(md, p.ticker).to_markdown()
-                except ProviderError:
-                    pass
+            out = behavior.decide_with_guard(md, pick_id, decision, reason)
+            p, guard = out.pick, out.guard
+            extra = f"\n({out.guard_error})" if out.guard_error else ""
+            if out.auto_waited:
+                crisis = ("\n\nBefore you decide again, look at how it behaved in past crises:\n" + out.crisis_markdown
+                          if out.crisis_markdown else "")
                 return (f"NOT approved yet - behavior guard. {guard.reason}\nA 24h cooling-off started "
                         f"(until {p.wait_until:%Y-%m-%d %H:%M} UTC). After it, approve again if you still want it."
                         f"\nsource: {guard.source}{crisis}\n\n{p.to_markdown()}")

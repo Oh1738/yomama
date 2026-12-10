@@ -274,6 +274,58 @@ Tell Claude: *"Let's do my money health check"*, then *"I'm thinking of buying 1
 
   Under 10 decisions it says it's too early to tell skill from luck.
 
+## Step 7 — the dashboard (style A "Terminal")
+
+**Simple version:** one dark screen in your browser with everything on it: your money health,
+how your portfolio did vs just buying the index, the pick waiting for your OK, your holdings,
+and the watcher's alerts. It runs on your PC only. There is no buy button. APPROVE writes your
+reason in the journal, and you place the order in your broker yourself.
+
+```powershell
+oivey-dash            # opens http://localhost:8765 with your real data (data\oivey.db)
+oivey-dash --sample   # made-up DEMO companies in a throwaway DB, badge "SAMPLE DATA"
+```
+
+Try `--sample` first to look around. Stop it with Ctrl+C. `--port 9000` picks another port,
+and `--no-browser` skips opening the browser.
+
+**Detailed version:**
+- **DASH**:
+  - Money Health chips. The approval card is replaced by "fix these first" while the gate fails.
+  - The portfolio chart is a time-weighted daily return in shekels, so adding money isn't "performance". The lines:
+    - **you**
+    - **your index mix**: each holding's money in its own index (TA-125 / S&P 500, in ILS). The headline "vs your index mix" is you minus this line, so currency moves don't count as stock-picking skill.
+    - **TA-125**
+    - **S&P 500 in ILS**
+  - Event markers E1, E2... are world events from `data/events.yaml` plus your holdings' unusual moves. Each is labeled "overlapped": same time, not proof of cause.
+  - Click any ticker for its own chart vs the index, with:
+    - crisis windows shaded
+    - unusual-move dots
+    - what happened at the same time
+  - The approval card shows:
+    - the score ring
+    - Layer 1 cards and Layer 2 red flags
+    - the crisis report card
+    - the suggested size (the 8% cap, kept inside your satellite limit)
+    - APPROVE / REJECT / WAIT 24H, each needing a reason
+  - The behavior guard works here too: approving right after a spike becomes a forced 24h wait, with the crisis card shown.
+  - Holdings show weight, P/L, vs index since your first buy, and the latest score. Index funds you marked core (`core_tickers`) are exempt from the per-stock cap.
+  - The watcher feed ends with the scoreboard line.
+- **PICKS**: all open picks plus your decision journal (decided picks, with your reasons).
+- **WATCHER**: all alerts, market status, last/next watcher check, the watchlist and every threshold.
+- **STRATEGIES**: the cards with their evidence links and their live record. **SCOREBOARD**: the full table.
+- **Sources everywhere**:
+  - The first source line is shown under each panel; "SOURCES & NOTES" unfolds the rest.
+  - Hover a ticker for its price source and fetch time.
+  - "DELAYED DATA" means free data that is about 15-20 min late.
+  - If a source fails, an amber box says which panel is missing, instead of showing old numbers as if they were fine.
+- **Safety**:
+  - It listens on 127.0.0.1 only and has no login, so it can't be opened from other machines.
+  - Other host names are refused, which stops "DNS rebinding" tricks.
+  - The only write (your decision) needs a custom header plus same-origin JSON, so another website open in your browser can't click APPROVE for you.
+  - All text is inserted as text, never as HTML.
+- The watcher now records its last run, which the header shows as LAST CHECK / NEXT. If a market is open and no check ran in 15 minutes, it says "watcher not running?".
+
 ## Tests (offline)
 
 ```powershell

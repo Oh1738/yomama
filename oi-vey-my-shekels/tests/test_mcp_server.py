@@ -3,7 +3,6 @@
 import asyncio
 import json
 
-import pytest
 from mcp import Client
 
 from conftest import FakeProvider

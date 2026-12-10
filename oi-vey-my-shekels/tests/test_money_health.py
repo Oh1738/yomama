@@ -1,7 +1,6 @@
 """Step 6 offline: Money Health gate, guardrails (cost, cap, core/satellite), behavior guard, scoreboard."""
 
 import datetime as dt
-import json
 
 import pytest
 
@@ -9,7 +8,7 @@ from conftest import NOW
 from helpers import bars, pass_gate
 from oivey.data.providers.base import PriceProvider, Quote
 from oivey.data.service import MarketData
-from oivey.journal import JournalError, create_pick, decide, list_picks, set_user_setting
+from oivey.journal import JournalError, create_pick, decide, set_user_setting
 from oivey.money_health import behavior
 from oivey.money_health.gate import evaluate, gate_status, load_answers, parse_quiz, save_answers, Answers
 from oivey.money_health.guardrails import limit_check, trade_cost

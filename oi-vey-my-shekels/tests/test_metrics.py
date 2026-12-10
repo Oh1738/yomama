@@ -3,8 +3,7 @@ import math
 
 import pytest
 
-from conftest import NOW
-from helpers import AS_OF, bars, daily_series, healthy_financials, snapshot
+from helpers import bars, daily_series, healthy_financials, snapshot
 from oivey.analysis.benchmark import compare
 from oivey.analysis.metrics import compute_metrics
 from oivey.data.providers.base import StatementPeriod

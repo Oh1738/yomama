@@ -16,7 +16,7 @@ from oivey.analysis.snapshot import benchmark_for
 from oivey.data.providers.base import ProviderError, utcnow
 from oivey.data.service import MarketData, normalize_ticker
 from oivey.data.store import Store, _iso, _parse_ts
-from oivey.journal import JournalError, get_setting
+from oivey.journal import JournalError, core_tickers, get_setting
 
 BASE_CURRENCY = "ILS"
 
@@ -124,6 +124,7 @@ class Holding(BaseModel):
     value_ils: float | None
     weight_pct: float | None
     over_cap: bool
+    core: bool = False  # an index fund the user marked core: the per-stock cap doesn't apply
     unrealized_pct: float | None
     since_buy_return: float | None
     benchmark: str
@@ -149,7 +150,7 @@ class PortfolioView(BaseModel):
         for h in self.holdings:
             vs = ("n/a" if h.since_buy_return is None or h.benchmark_since_buy is None else
                   f"{h.since_buy_return * 100:+.1f}% vs {h.benchmark} {h.benchmark_since_buy * 100:+.1f}%")
-            weight = f(h.weight_pct, ".1f") + "%" + (" OVER CAP" if h.over_cap else "")
+            weight = f(h.weight_pct, ".1f") + "%" + (" OVER CAP" if h.over_cap else " (core)" if h.core else "")
             lines.append(f"| {h.ticker} | {h.shares:g} | {h.avg_cost:.2f} {h.currency} | {f(h.last_price, '.2f')} "
                          f"({h.price_date}) | {f(h.value_ils, ',.0f')} | {weight} | "
                          f"{'n/a' if h.unrealized_pct is None else f'{h.unrealized_pct * 100:+.1f}%'} | {vs} |")
@@ -163,6 +164,7 @@ class PortfolioView(BaseModel):
 def portfolio_view(md: MarketData, store: Store, now: dt.datetime | None = None) -> PortfolioView:
     now = now or utcnow()
     cap = float(get_setting(store, "max_position_pct"))
+    core = set(core_tickers(store))
     notes: list[str] = []
     usd_ils = fx_src = None
     try:
@@ -191,7 +193,7 @@ def portfolio_view(md: MarketData, store: Store, now: dt.datetime | None = None)
             last_price=last.close if last else None, price_date=last.date if last else None,
             price_source=f"{last.source} fetched {last.fetched_at:%Y-%m-%d %H:%M} UTC" if last else None,
             value=value, value_ils=value * rate if value is not None and rate else None,
-            weight_pct=None, over_cap=False,
+            weight_pct=None, over_cap=False, core=p.ticker in core,
             unrealized_pct=(last.close / p.avg_cost - 1) if last else None,
             since_buy_return=since, benchmark=bench, benchmark_since_buy=bench_since,
         ))
@@ -201,7 +203,7 @@ def portfolio_view(md: MarketData, store: Store, now: dt.datetime | None = None)
         for h in holdings:
             if h.value_ils is not None:
                 h.weight_pct = 100 * h.value_ils / total
-                h.over_cap = h.weight_pct > cap
+                h.over_cap = h.weight_pct > cap and not h.core
     if holdings:
         notes.append("Weights are of what's logged here only. Log your index funds too (e.g. the ETF/fund "
                      "ticker you hold) so the per-stock cap is measured against your real total.")

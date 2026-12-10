@@ -3,7 +3,7 @@ import datetime as dt
 import pytest
 
 from conftest import NOW, FakeProvider
-from oivey.data.providers.base import ProviderError, Quote
+from oivey.data.providers.base import ProviderError
 from oivey.data.service import MarketData
 from oivey.data.store import Store
 

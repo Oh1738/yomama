@@ -49,6 +49,8 @@ SUMMARY_WINDOW = dt.timedelta(hours=3)  # send the summary within 3h of the last
 NEWS_MAX_AGE = dt.timedelta(hours=36)
 CHECK_ERRORS = (ProviderError, JournalError, ValueError, KeyError, ZeroDivisionError)
 
+LAST_RUN_MARK = "watcher:last_run"
+
 
 @dataclass
 class Alert:
@@ -257,8 +259,8 @@ def check_caps(md: MarketData, active: list[str], now: dt.datetime) -> list[Aler
     out: list[Alert] = []
     for h in view.holdings:
         market = mh.market_of(h.ticker)
-        if h.weight_pct is None or market not in active:
-            continue
+        if h.weight_pct is None or market not in active or h.core:
+            continue  # core index funds are exempt from the per-stock cap
         day = mh.local_today(market, now)
         basis = f"weights from {h.price_source}" + (f", USD/ILS {view.fx_source}" if view.fx_source else "")
         if h.weight_pct >= view.cap_pct:
@@ -471,6 +473,7 @@ def run_once(
     if not dry_run:
         report.sent, report.failed, errs = deliver(store, notifiers, now)
         report.errors += errs
+        store.set_mark(LAST_RUN_MARK, now)  # the dashboard shows "last check"
     return report
 
 

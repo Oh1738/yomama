@@ -91,3 +91,49 @@ def cooled_off_recently(store: Store, ticker: str, side: str, now: dt.datetime |
     now = now or utcnow()
     started = store.get_mark(_key(ticker, side))
     return started is not None and started + COOLOFF <= now <= started + COOLOFF + within
+
+
+class DecisionOutcome(BaseModel):
+    """What happened when the user decided on a pick (shared by the MCP tool and the dashboard)."""
+
+    model_config = {"arbitrary_types_allowed": True}
+
+    pick: object  # journal.Pick (kept loose: journal must not import this module)
+    guard: Guard | None = None
+    guard_error: str | None = None
+    crisis_markdown: str | None = None
+    crisis_lines: list[str] = Field(default_factory=list)
+
+    @property
+    def auto_waited(self) -> bool:
+        """An approve that the behavior guard turned into a 24h cooling-off."""
+        return self.guard is not None and self.guard.triggered and self.pick.status == "waiting"
+
+
+def decide_with_guard(
+    md: MarketData, pick_id: int, decision: Literal["approve", "reject", "wait"], reason: str,
+    now: dt.datetime | None = None,
+) -> DecisionOutcome:
+    """Journal the user's decision. An approve first runs the behavior guard (a buy right after a
+    spike becomes a forced 24h wait) and, if it fires, loads the crisis card to look at first.
+    Never buys anything."""
+    from oivey.analysis.crisis import load_crisis_card  # local: crisis pulls in the events stack
+    from oivey.data.providers.base import ProviderError
+    from oivey.journal import decide, get_pick
+
+    guard = guard_error = None
+    if decision == "approve":
+        ticker = get_pick(md.store, pick_id).ticker
+        try:
+            guard = check_move(md, ticker, "buy", now=now)
+        except ProviderError as exc:
+            guard_error = f"Behavior guard couldn't check recent prices: {exc}"
+    pick = decide(md.store, pick_id, decision, reason, now=now, guard=guard)
+    out = DecisionOutcome(pick=pick, guard=guard, guard_error=guard_error)
+    if out.auto_waited:
+        try:
+            card = load_crisis_card(md, pick.ticker)
+            out.crisis_markdown, out.crisis_lines = card.to_markdown(), card.short_lines()
+        except ProviderError:
+            pass
+    return out
