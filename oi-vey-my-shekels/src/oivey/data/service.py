@@ -1,0 +1,213 @@
+"""MarketData: the one door the rest of the app uses for data.
+
+Cache-first: SQLite is checked before any provider is called. Routing:
+  - history + fundamentals: Yahoo (US and TASE)
+  - quotes: Finnhub for US when a key is set (fresher), else Yahoo
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+
+from pydantic import BaseModel
+
+from oivey.data.providers.base import (
+    FundamentalValue,
+    PriceBar,
+    PriceProvider,
+    ProviderError,
+    Quote,
+    utcnow,
+)
+from oivey.data.store import Store
+
+log = logging.getLogger(__name__)
+
+# A bar for day D is treated as final once fetched this long after UTC midnight ending D.
+# (TASE and US both close before UTC midnight; the buffer lets Yahoo settle the bar.)
+FINAL_AFTER = dt.timedelta(hours=26)
+# Cached prices that may still change (today's bar) are reused for this long.
+LIVE_TTL = dt.timedelta(minutes=15)
+QUOTE_TTL = dt.timedelta(seconds=60)
+FUNDAMENTALS_TTL = dt.timedelta(days=1)
+# If a re-fetched cached day moved more than this, history was re-adjusted (split/dividend).
+ADJUST_TOLERANCE = 0.0005
+
+
+def normalize_ticker(ticker: str) -> str:
+    t = ticker.strip().upper()
+    if not t:
+        raise ValueError("Empty ticker.")
+    return t
+
+
+class HistoryResult(BaseModel):
+    ticker: str
+    bars: list[PriceBar]
+    from_cache: bool
+    fetched_range: tuple[dt.date, dt.date] | None = None
+    refreshed_for_adjustment: bool = False
+
+
+class MarketData:
+    def __init__(
+        self,
+        store: Store,
+        history_provider: PriceProvider,
+        quote_providers: list[PriceProvider] | None = None,
+    ) -> None:
+        self.store = store
+        self.history_provider = history_provider
+        # Tried in order; first that supports the ticker and succeeds wins.
+        self.quote_providers = quote_providers or [history_provider]
+        self._quote_cache: dict[str, Quote] = {}
+
+    # ---------------------------------------------------------------- history
+    def get_history(
+        self,
+        ticker: str,
+        start: dt.date,
+        end: dt.date | None = None,
+        now: dt.datetime | None = None,
+    ) -> HistoryResult:
+        ticker = normalize_ticker(ticker)
+        now = now or utcnow()
+        today = now.date()
+        end = min(end or today, today)
+        if start > end:
+            return HistoryResult(ticker=ticker, bars=[], from_cache=True)
+
+        missing = self._missing_days(ticker, start, end, now)
+        if not missing:
+            return HistoryResult(
+                ticker=ticker, bars=self.store.get_prices(ticker, start, end), from_cache=True
+            )
+
+        fetch_start, fetch_end = min(missing), max(missing)
+        refreshed = self._fetch_and_store(ticker, fetch_start, fetch_end)
+        if refreshed:
+            # Old cached prices were re-adjusted by Yahoo -> refetch the whole requested range.
+            fetch_start, fetch_end = start, end
+            self._fetch_and_store(ticker, start, end, check_overlap=False)
+        return HistoryResult(
+            ticker=ticker,
+            bars=self.store.get_prices(ticker, start, end),
+            from_cache=False,
+            fetched_range=(fetch_start, fetch_end),
+            refreshed_for_adjustment=refreshed,
+        )
+
+    def _missing_days(
+        self, ticker: str, start: dt.date, end: dt.date, now: dt.datetime
+    ) -> list[dt.date]:
+        fetches = self.store.get_fetches(ticker)
+        missing: list[dt.date] = []
+        day = start
+        while day <= end:
+            if not any(self._covers(f, day, now) for f in fetches):
+                missing.append(day)
+            day += dt.timedelta(days=1)
+        return missing
+
+    @staticmethod
+    def _covers(fetch: tuple[dt.date, dt.date, dt.datetime], day: dt.date, now: dt.datetime) -> bool:
+        f_start, f_end, fetched_at = fetch
+        if not (f_start <= day <= f_end):
+            return False
+        day_end_utc = dt.datetime.combine(day, dt.time(), tzinfo=dt.timezone.utc)
+        if fetched_at >= day_end_utc + FINAL_AFTER:
+            return True  # fetched well after that day closed -> final
+        return now - fetched_at < LIVE_TTL  # possibly partial -> only briefly reusable
+
+    def _fetch_and_store(
+        self, ticker: str, start: dt.date, end: dt.date, check_overlap: bool = True
+    ) -> bool:
+        """Fetch [start, end] from the provider. Returns True if cached history turned out stale
+        (split/dividend re-adjustment) and was wiped."""
+        anchor: PriceBar | None = None
+        fetch_start = start
+        if check_overlap:
+            # Re-fetch the last cached bar before `start` and compare: if Yahoo re-adjusted
+            # history (split or dividend), our old cached numbers are wrong.
+            prior = self.store.get_prices(ticker, start - dt.timedelta(days=10), start - dt.timedelta(days=1))
+            if prior:
+                anchor = prior[-1]
+                fetch_start = anchor.date
+
+        bars = self.history_provider.get_history(ticker, fetch_start, end)
+        fetched_at = bars[0].fetched_at if bars else utcnow()
+
+        if anchor is not None:
+            new_anchor = next((b for b in bars if b.date == anchor.date), None)
+            if new_anchor is not None and self._adjusted(anchor, new_anchor):
+                log.warning("%s history was re-adjusted (split/dividend); refreshing cache", ticker)
+                self._wipe_prices(ticker)
+                return True
+
+        self.store.upsert_prices(bars)
+        self.store.record_fetch(ticker, start, end, self.history_provider.name, fetched_at)
+        return False
+
+    @staticmethod
+    def _adjusted(old: PriceBar, new: PriceBar) -> bool:
+        def moved(a: float | None, b: float | None) -> bool:
+            if a is None or b is None or a == 0:
+                return False
+            return abs(b - a) / abs(a) > ADJUST_TOLERANCE
+
+        return moved(old.close, new.close) or moved(old.adj_close, new.adj_close)
+
+    def _wipe_prices(self, ticker: str) -> None:
+        with self.store.conn:
+            self.store.conn.execute("DELETE FROM prices WHERE ticker=?", (ticker,))
+            self.store.conn.execute("DELETE FROM price_fetches WHERE ticker=?", (ticker,))
+
+    # ------------------------------------------------------------------ quote
+    def get_quote(self, ticker: str, now: dt.datetime | None = None) -> Quote:
+        ticker = normalize_ticker(ticker)
+        now = now or utcnow()
+        cached = self._quote_cache.get(ticker)
+        if cached and now - cached.fetched_at < QUOTE_TTL:
+            return cached
+        errors: list[str] = []
+        for provider in self.quote_providers:
+            if not provider.supports(ticker):
+                continue
+            try:
+                quote = provider.get_quote(ticker)
+            except ProviderError as exc:
+                errors.append(f"{provider.name}: {exc}")
+                continue
+            self._quote_cache[ticker] = quote
+            return quote
+        raise ProviderError(f"No quote for {ticker}. " + (" | ".join(errors) or "No provider supports it."))
+
+    # ----------------------------------------------------------- fundamentals
+    def get_fundamentals(self, ticker: str, now: dt.datetime | None = None) -> list[FundamentalValue]:
+        ticker = normalize_ticker(ticker)
+        now = now or utcnow()
+        cached = self.store.get_fundamentals(ticker)
+        if cached and all(now - v.as_of < FUNDAMENTALS_TTL for v in cached):
+            return cached
+        getter = getattr(self.history_provider, "get_fundamentals", None)
+        if getter is None:
+            raise ProviderError(f"{self.history_provider.name} has no fundamentals.")
+        fresh = getter(ticker)
+        self.store.replace_fundamentals(ticker, self.history_provider.name, fresh)
+        return self.store.get_fundamentals(ticker)
+
+
+def build_market_data(settings=None) -> MarketData:
+    """Wire up the real providers from .env settings."""
+    from oivey.config import load_settings
+    from oivey.data.providers.finnhub import FinnhubProvider
+    from oivey.data.providers.yahoo import YahooProvider
+
+    settings = settings or load_settings()
+    yahoo = YahooProvider()
+    quote_providers: list[PriceProvider] = []
+    if settings.finnhub_api_key:
+        quote_providers.append(FinnhubProvider(settings.finnhub_api_key))
+    quote_providers.append(yahoo)
+    return MarketData(Store(settings.db_path), yahoo, quote_providers)

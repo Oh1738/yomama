@@ -1,0 +1,245 @@
+"""SQLite storage: one file (data/oivey.db). Doubles as the price cache so we stay under
+free-tier rate limits. All timestamps are stored as UTC ISO-8601 strings."""
+
+from __future__ import annotations
+
+import datetime as dt
+import sqlite3
+from collections.abc import Iterable
+from pathlib import Path
+
+from oivey.data.providers.base import FundamentalValue, PriceBar
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS prices (
+    ticker TEXT NOT NULL,
+    date TEXT NOT NULL,
+    open REAL, high REAL, low REAL,
+    close REAL NOT NULL,
+    adj_close REAL,
+    volume INTEGER,
+    currency TEXT,
+    source TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (ticker, date)
+);
+
+-- Which date ranges we already asked a provider for. Needed because weekends and
+-- holidays have no rows, so "no row" alone can't tell us whether we already looked.
+CREATE TABLE IF NOT EXISTS price_fetches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticker TEXT NOT NULL,
+    range_start TEXT NOT NULL,
+    range_end TEXT NOT NULL,
+    source TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_price_fetches_ticker ON price_fetches(ticker);
+
+CREATE TABLE IF NOT EXISTS fundamentals (
+    ticker TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value REAL,
+    as_of TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (ticker, field, source)
+);
+
+CREATE TABLE IF NOT EXISTS strategies (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    rules_json TEXT NOT NULL,
+    evidence TEXT,
+    added_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scores (
+    ticker TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    score REAL,
+    details_json TEXT,
+    computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_scores ON scores(ticker, strategy_id, computed_at);
+
+CREATE TABLE IF NOT EXISTS picks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticker TEXT NOT NULL,
+    score REAL,
+    red_flags_json TEXT,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'rejected', 'waiting')),
+    user_reason TEXT,
+    decided_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticker TEXT NOT NULL,
+    shares REAL NOT NULL,
+    cost_per_share REAL NOT NULL,
+    currency TEXT NOT NULL,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticker TEXT,
+    trigger TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sent_via TEXT
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL,
+    title TEXT NOT NULL,
+    category TEXT,
+    scope TEXT NOT NULL CHECK (scope IN ('world', 'market', 'company')),
+    ticker TEXT,
+    source TEXT
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+
+def _iso(ts: dt.datetime) -> str:
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    return ts.astimezone(dt.timezone.utc).isoformat()
+
+
+def _parse_ts(s: str) -> dt.datetime:
+    ts = dt.datetime.fromisoformat(s)
+    return ts if ts.tzinfo else ts.replace(tzinfo=dt.timezone.utc)
+
+
+class Store:
+    def __init__(self, path: Path | str) -> None:
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        # timeout: the watcher and dashboard may hit the file at the same time.
+        self.conn = sqlite3.connect(self.path, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        if self.path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # ---------------------------------------------------------------- prices
+    def upsert_prices(self, bars: Iterable[PriceBar]) -> int:
+        rows = [
+            (
+                b.ticker, b.date.isoformat(), b.open, b.high, b.low, b.close, b.adj_close,
+                b.volume, b.currency, b.source, _iso(b.fetched_at),
+            )
+            for b in bars
+        ]
+        with self.conn:
+            self.conn.executemany(
+                """INSERT INTO prices (ticker, date, open, high, low, close, adj_close, volume,
+                                       currency, source, fetched_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(ticker, date) DO UPDATE SET
+                     open=excluded.open, high=excluded.high, low=excluded.low,
+                     close=excluded.close, adj_close=excluded.adj_close, volume=excluded.volume,
+                     currency=excluded.currency, source=excluded.source,
+                     fetched_at=excluded.fetched_at""",
+                rows,
+            )
+        return len(rows)
+
+    def get_prices(self, ticker: str, start: dt.date, end: dt.date) -> list[PriceBar]:
+        cur = self.conn.execute(
+            "SELECT * FROM prices WHERE ticker=? AND date BETWEEN ? AND ? ORDER BY date",
+            (ticker, start.isoformat(), end.isoformat()),
+        )
+        return [
+            PriceBar(
+                ticker=r["ticker"],
+                date=dt.date.fromisoformat(r["date"]),
+                open=r["open"], high=r["high"], low=r["low"], close=r["close"],
+                adj_close=r["adj_close"], volume=r["volume"], currency=r["currency"],
+                source=r["source"], fetched_at=_parse_ts(r["fetched_at"]),
+            )
+            for r in cur
+        ]
+
+    def record_fetch(
+        self, ticker: str, start: dt.date, end: dt.date, source: str, fetched_at: dt.datetime
+    ) -> None:
+        with self.conn:
+            # Older fetches fully inside this one are now redundant -> keep the table small.
+            self.conn.execute(
+                "DELETE FROM price_fetches WHERE ticker=? AND range_start>=? AND range_end<=? "
+                "AND fetched_at<=?",
+                (ticker, start.isoformat(), end.isoformat(), _iso(fetched_at)),
+            )
+            self.conn.execute(
+                "INSERT INTO price_fetches (ticker, range_start, range_end, source, fetched_at) "
+                "VALUES (?,?,?,?,?)",
+                (ticker, start.isoformat(), end.isoformat(), source, _iso(fetched_at)),
+            )
+
+    def get_fetches(self, ticker: str) -> list[tuple[dt.date, dt.date, dt.datetime]]:
+        cur = self.conn.execute(
+            "SELECT range_start, range_end, fetched_at FROM price_fetches WHERE ticker=?", (ticker,)
+        )
+        return [
+            (dt.date.fromisoformat(r[0]), dt.date.fromisoformat(r[1]), _parse_ts(r[2])) for r in cur
+        ]
+
+    # ---------------------------------------------------------- fundamentals
+    def replace_fundamentals(self, ticker: str, source: str, values: Iterable[FundamentalValue]) -> None:
+        """Swap a ticker's fundamentals from one source for a fresh set (drops fields that vanished)."""
+        values = list(values)
+        with self.conn:
+            self.conn.execute("DELETE FROM fundamentals WHERE ticker=? AND source=?", (ticker, source))
+            self.conn.executemany(
+                """INSERT INTO fundamentals (ticker, field, value, as_of, source) VALUES (?,?,?,?,?)
+                   ON CONFLICT(ticker, field, source) DO UPDATE SET
+                     value=excluded.value, as_of=excluded.as_of""",
+                [(v.ticker, v.field, v.value, _iso(v.as_of), v.source) for v in values],
+            )
+
+    def get_fundamentals(self, ticker: str) -> list[FundamentalValue]:
+        cur = self.conn.execute(
+            "SELECT * FROM fundamentals WHERE ticker=? ORDER BY field", (ticker,)
+        )
+        return [
+            FundamentalValue(
+                ticker=r["ticker"], field=r["field"], value=r["value"],
+                as_of=_parse_ts(r["as_of"]), source=r["source"],
+            )
+            for r in cur
+        ]
+
+    # -------------------------------------------------------------- settings
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
