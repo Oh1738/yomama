@@ -162,3 +162,29 @@ def test_fetch_log_compacts(store):
         p.fetched_at = t
         md.get_history("AAPL", today - dt.timedelta(days=5), now=t)
     assert len(store.get_fetches("AAPL")) <= 2
+
+
+def test_financials_cache_and_fx(store):
+    from oivey.data.providers.base import Financials, StatementPeriod
+
+    class FP(FakeProvider):
+        def __init__(self):
+            super().__init__()
+            self.fcalls = 0
+
+        def get_financials(self, ticker):
+            self.fcalls += 1
+            return Financials(ticker=ticker, financial_currency="USD", price_currency="ILS",
+                              annual=[StatementPeriod(period_end=dt.date(2025, 12, 31), values={"net_income": 1.0})],
+                              dividends=[(dt.date(2025, 1, 1), 0.5)], source="fake", fetched_at=self.fetched_at)
+
+    p = FP()
+    md = MarketData(store, p)
+    f1 = md.get_financials("teva.ta", now=NOW)
+    f2 = md.get_financials("TEVA.TA", now=NOW + dt.timedelta(hours=2))
+    assert p.fcalls == 1 and f2 == f1 and f2.dividends == [(dt.date(2025, 1, 1), 0.5)]
+    md.get_financials("TEVA.TA", now=NOW + dt.timedelta(days=2))
+    assert p.fcalls == 2
+    assert md.get_fx_rate("USD", "USD", now=NOW).rate == 1.0
+    fx = md.get_fx_rate("USD", "ILS", now=NOW)
+    assert fx.source == "fake:USDILS=X" and fx.on <= NOW.date()

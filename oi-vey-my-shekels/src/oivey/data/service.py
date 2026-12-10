@@ -13,7 +13,9 @@ import logging
 from pydantic import BaseModel
 
 from oivey.data.providers.base import (
+    Financials,
     FundamentalValue,
+    NoDataError,
     PriceBar,
     PriceProvider,
     ProviderError,
@@ -31,6 +33,7 @@ FINAL_AFTER = dt.timedelta(hours=26)
 LIVE_TTL = dt.timedelta(minutes=15)
 QUOTE_TTL = dt.timedelta(seconds=60)
 FUNDAMENTALS_TTL = dt.timedelta(days=1)
+FINANCIALS_TTL = dt.timedelta(days=1)
 # If a re-fetched cached day moved more than this, history was re-adjusted (split/dividend).
 ADJUST_TOLERANCE = 0.0005
 
@@ -40,6 +43,17 @@ def normalize_ticker(ticker: str) -> str:
     if not t:
         raise ValueError("Empty ticker.")
     return t
+
+
+class FxRate(BaseModel):
+    """`rate` units of `quote` per 1 unit of `base` (USD->ILS 3.28 means $1 = 3.28 ILS)."""
+
+    base: str
+    quote: str
+    rate: float
+    on: dt.date
+    source: str
+    fetched_at: dt.datetime
 
 
 class HistoryResult(BaseModel):
@@ -196,6 +210,40 @@ class MarketData:
         fresh = getter(ticker)
         self.store.replace_fundamentals(ticker, self.history_provider.name, fresh)
         return self.store.get_fundamentals(ticker)
+
+
+    # ------------------------------------------------------------ financials
+    def get_financials(self, ticker: str, now: dt.datetime | None = None) -> Financials:
+        ticker = normalize_ticker(ticker)
+        now = now or utcnow()
+        cached = self.store.get_financials(ticker)
+        if cached and now - cached.fetched_at < FINANCIALS_TTL:
+            return cached
+        getter = getattr(self.history_provider, "get_financials", None)
+        if getter is None:
+            raise ProviderError(f"{self.history_provider.name} has no financial statements.")
+        fresh = getter(ticker)
+        self.store.put_financials(fresh)
+        return fresh
+
+    # -------------------------------------------------------------------- fx
+    def get_fx_rate(
+        self, base: str, quote: str, on: dt.date | None = None, now: dt.datetime | None = None
+    ) -> FxRate:
+        """Latest daily FX close on or before `on`, from Yahoo pairs like USDILS=X (cached)."""
+        now = now or utcnow()
+        on = on or now.date()
+        if base == quote:
+            return FxRate(base=base, quote=quote, rate=1.0, on=on, source="identity", fetched_at=now)
+        pair = f"{base}{quote}=X"
+        bars = self.get_history(pair, on - dt.timedelta(days=10), on, now=now).bars
+        if not bars:
+            raise NoDataError(f"No {base}->{quote} exchange rate near {on} (Yahoo {pair}).")
+        last = bars[-1]
+        return FxRate(
+            base=base, quote=quote, rate=last.close, on=last.date,
+            source=f"{last.source}:{pair}", fetched_at=last.fetched_at,
+        )
 
 
 def build_market_data(settings=None) -> MarketData:

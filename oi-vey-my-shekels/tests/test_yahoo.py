@@ -136,3 +136,42 @@ def test_percent_fields_converted_to_fractions():
     assert math.isclose(vals["dividendYield"], 0.0031)
     assert math.isclose(vals["debtToEquity"], 0.84286)
     assert vals["returnOnEquity"] == 1.42
+
+
+def test_financials_parsing_maps_fields_converts_dividends_and_drops_nan_columns():
+    import pandas as pd
+
+    cols = [pd.Timestamp("2025-12-31"), pd.Timestamp("2024-12-31"), pd.Timestamp("2020-12-31")]
+    nan = float("nan")
+    income = pd.DataFrame({cols[0]: [500.0, 100.0], cols[1]: [400.0, 80.0], cols[2]: [nan, nan]},
+                          index=["Operating Revenue", "Net Income"])
+    bs = pd.DataFrame({cols[0]: [1000.0, 10.0], cols[1]: [900.0, 10.0], cols[2]: [nan, nan]},
+                      index=["Total Assets", "Ordinary Shares Number"])
+    cf = pd.DataFrame({cols[0]: [-30.0], cols[1]: [-25.0], cols[2]: [nan]}, index=["Cash Dividends Paid"])
+    divs = pd.Series([2789.19, 30.0], index=pd.DatetimeIndex(["2017-08-29", "2017-11-28"]).tz_localize("Asia/Jerusalem"))
+    fake = FakeYfTicker(make_df(TASE_ROWS), currency="ILA",
+                        info={"currency": "ILA", "financialCurrency": "USD", "sharesOutstanding": 10.0, "sector": "Healthcare"})
+    fake.income_stmt, fake.balance_sheet, fake.cashflow = income, bs, cf
+    fake.quarterly_income_stmt = pd.DataFrame()
+    fake.dividends = divs
+    f = YahooProvider(lambda t: fake).get_financials("TEVA.TA")
+    assert f.price_currency == "ILS" and f.financial_currency == "USD"
+    assert [p.period_end.year for p in f.annual] == [2025, 2024]  # all-NaN 2020 dropped
+    assert f.annual[0].values == {"revenue": 500.0, "net_income": 100.0, "total_assets": 1000.0,
+                                  "shares_outstanding": 10.0, "dividends_paid": -30.0}
+    assert f.dividends[0] == (dt.date(2017, 8, 29), pytest.approx(27.8919))  # agorot -> ILS
+
+
+def test_yahoo_price_ratios_skipped_when_currencies_differ():
+    fake = FakeYfTicker(make_df(TASE_ROWS), currency="ILA",
+                        info={"currency": "ILA", "financialCurrency": "USD", "trailingPE": 95.1, "returnOnEquity": 0.07})
+    fields = {v.field for v in YahooProvider(lambda t: fake).get_fundamentals("TEVA.TA")}
+    assert fields == {"returnOnEquity"}
+
+
+def test_multi_class_shares_use_implied_total():
+    from oivey.data.providers.yahoo import _total_shares
+
+    assert _total_shares({"sharesOutstanding": 5.888e9, "impliedSharesOutstanding": 12.294e9}) == 12.294e9  # GOOGL
+    assert _total_shares({"sharesOutstanding": 10.0}) == 10.0
+    assert _total_shares({}) is None

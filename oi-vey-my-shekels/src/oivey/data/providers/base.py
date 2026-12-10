@@ -90,6 +90,37 @@ class NewsItem(BaseModel):
     fetched_at: dt.datetime
 
 
+class StatementPeriod(BaseModel):
+    """One reporting period. values use our canonical field names (see yahoo.FIELD_MAP)."""
+
+    period_end: dt.date
+    values: dict[str, float]
+
+
+class Financials(BaseModel):
+    """Company statements + dividend history.
+
+    IMPORTANT: statement values are in `financial_currency` (TEVA reports in USD), while
+    prices and dividends are in `price_currency` (TEVA trades in ILS). Never divide one by
+    the other without an FX conversion.
+    """
+
+    ticker: str
+    financial_currency: str | None
+    price_currency: str | None
+    annual: list[StatementPeriod] = Field(default_factory=list, description="newest first")
+    quarterly: list[StatementPeriod] = Field(default_factory=list, description="newest first")
+    dividends: list[tuple[dt.date, float]] = Field(
+        default_factory=list, description="(ex-date, amount per share) in price_currency, oldest first"
+    )
+    shares_outstanding: float | None = None
+    held_pct_institutions: float | None = None
+    sector: str | None = None
+    quote_type: str | None = None
+    source: str
+    fetched_at: dt.datetime
+
+
 class PriceProvider(ABC):
     """Anything that can return daily price history. Swap providers without touching callers."""
 

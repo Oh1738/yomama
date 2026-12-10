@@ -16,6 +16,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 oivey-fetch = "oivey.data.check:main"
+oivey-analyze = "oivey.strategies.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]

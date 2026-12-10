@@ -1,4 +1,6 @@
 from oivey.data.providers.base import (
+    Financials,
+    StatementPeriod,
     FundamentalValue,
     NewsItem,
     NoDataError,
@@ -11,6 +13,8 @@ from oivey.data.providers.base import (
 )
 
 __all__ = [
+    "Financials",
+    "StatementPeriod",
     "FundamentalValue",
     "NewsItem",
     "NoDataError",

@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
 
-from oivey.data.providers.base import FundamentalValue, PriceBar
+from oivey.data.providers.base import Financials, FundamentalValue, PriceBar
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS prices (
@@ -43,6 +43,14 @@ CREATE TABLE IF NOT EXISTS fundamentals (
     as_of TEXT NOT NULL,
     source TEXT NOT NULL,
     PRIMARY KEY (ticker, field, source)
+);
+
+-- Whole statement bundle per ticker as JSON (statements change quarterly; cheap to refetch).
+CREATE TABLE IF NOT EXISTS financials_cache (
+    ticker TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    source TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS strategies (
@@ -230,6 +238,22 @@ class Store:
             )
             for r in cur
         ]
+
+    # ------------------------------------------------------------ financials
+    def put_financials(self, fin: Financials) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO financials_cache (ticker, payload_json, source, fetched_at) VALUES (?,?,?,?) "
+                "ON CONFLICT(ticker) DO UPDATE SET payload_json=excluded.payload_json, "
+                "source=excluded.source, fetched_at=excluded.fetched_at",
+                (fin.ticker, fin.model_dump_json(), fin.source, _iso(fin.fetched_at)),
+            )
+
+    def get_financials(self, ticker: str) -> Financials | None:
+        row = self.conn.execute(
+            "SELECT payload_json FROM financials_cache WHERE ticker=?", (ticker,)
+        ).fetchone()
+        return Financials.model_validate_json(row[0]) if row else None
 
     # -------------------------------------------------------------- settings
     def get_setting(self, key: str, default: str | None = None) -> str | None:

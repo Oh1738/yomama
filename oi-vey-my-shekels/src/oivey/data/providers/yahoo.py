@@ -13,12 +13,14 @@ from collections.abc import Callable
 from typing import Any
 
 from oivey.data.providers.base import (
+    Financials,
     FundamentalValue,
     NoDataError,
     PriceBar,
     PriceProvider,
     ProviderError,
     Quote,
+    StatementPeriod,
     normalize_currency,
     utcnow,
 )
@@ -54,6 +56,57 @@ FUNDAMENTAL_FIELDS = (
 # Yahoo reports these in PERCENT (AAPL dividendYield 0.31 = 0.31%, debtToEquity 84 = 84%)
 # while the rest are fractions (ROE 1.42 = 142%). Convert so EVERY ratio we store is a fraction.
 PERCENT_FIELDS = {"dividendYield", "debtToEquity"}
+# Price / statement ratios that Yahoo gets wrong when the stock trades in one currency
+# and reports in another (TEVA.TA: ILS price, USD statements). We compute these ourselves.
+PRICE_RATIO_FIELDS = {"trailingPE", "forwardPE", "pegRatio", "trailingPegRatio", "priceToBook"}
+
+
+# Canonical field -> Yahoo row labels, first one present wins. Yahoo renames rows sometimes;
+# add new spellings here rather than touching the metrics code.
+FIELD_MAP: dict[str, tuple[str, ...]] = {
+    "revenue": ("Total Revenue", "Operating Revenue"),
+    "gross_profit": ("Gross Profit",),
+    "ebit": ("EBIT", "Operating Income"),
+    "net_income": ("Net Income Common Stockholders", "Net Income"),
+    "total_assets": ("Total Assets",),
+    "current_assets": ("Current Assets",),
+    "current_liabilities": ("Current Liabilities",),
+    "long_term_debt": ("Long Term Debt", "Long Term Debt And Capital Lease Obligation"),
+    "total_debt": ("Total Debt",),
+    "cash": ("Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"),
+    "equity": ("Stockholders Equity", "Common Stock Equity"),
+    "net_ppe": ("Net PPE",),
+    "shares_outstanding": ("Ordinary Shares Number", "Share Issued"),
+    "operating_cash_flow": ("Operating Cash Flow",),
+    "capex": ("Capital Expenditure",),
+    "free_cash_flow": ("Free Cash Flow",),
+    "dividends_paid": ("Cash Dividends Paid", "Common Stock Dividend Paid"),
+    "buybacks": ("Repurchase Of Capital Stock", "Common Stock Payments"),
+    "stock_issued": ("Issuance Of Capital Stock", "Common Stock Issuance"),
+}
+
+
+def _statement_periods(*frames: Any) -> list[StatementPeriod]:
+    """Merge Yahoo statement DataFrames (rows=labels, cols=period dates) into periods, newest first."""
+    by_date: dict[dt.date, dict[str, float]] = {}
+    for df in frames:
+        if df is None or getattr(df, "empty", True):
+            continue
+        for col in df.columns:
+            day = col.date() if hasattr(col, "date") else dt.date.fromisoformat(str(col)[:10])
+            values = by_date.setdefault(day, {})
+            for field, labels in FIELD_MAP.items():
+                if field in values:
+                    continue
+                for label in labels:
+                    if label in df.index:
+                        v = _num(df.at[label, col])
+                        if v is not None:
+                            values[field] = v
+                            break
+    # Yahoo pads old periods with all-NaN columns -> drop periods with nothing useful.
+    periods = [StatementPeriod(period_end=d, values=v) for d, v in by_date.items() if len(v) >= 2]
+    return sorted(periods, key=lambda p: p.period_end, reverse=True)
 
 
 def _num(value: Any) -> float | None:
@@ -65,6 +118,13 @@ def _num(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return None if math.isnan(f) or math.isinf(f) else f
+
+
+def _total_shares(info: dict) -> float | None:
+    """All share classes. Yahoo's sharesOutstanding counts only one class for GOOGL / BRK-B
+    (GOOGL: 5.9B vs 12.3B real); impliedSharesOutstanding covers every class."""
+    vals = [v for v in (_num(info.get("impliedSharesOutstanding")), _num(info.get("sharesOutstanding"))) if v]
+    return max(vals) if vals else None
 
 
 def _guess_currency(ticker: str) -> str | None:
@@ -190,6 +250,49 @@ class YahooProvider(PriceProvider):
             fetched_at=utcnow(),
         )
 
+    # ------------------------------------------------------------ financials
+    def get_financials(self, ticker: str) -> Financials:
+        t = self._ticker_factory(ticker)
+        try:
+            info = t.info or {}
+            annual = _statement_periods(t.income_stmt, t.balance_sheet, t.cashflow)
+            quarterly = _statement_periods(t.quarterly_income_stmt)
+            divs = t.dividends
+        except Exception as exc:
+            raise ProviderError(
+                f"Yahoo statements failed for {ticker}: {str(exc).rstrip('.')}. Try again later."
+            ) from exc
+        if not annual:
+            raise NoDataError(
+                f"Yahoo has no financial statements for {ticker} (ETFs/indices have none)."
+            )
+        raw_price_ccy = info.get("currency") or _guess_currency(ticker)
+        price_ccy, mult = normalize_currency(raw_price_ccy)
+        # Statements are in full units even for TASE (USD for TEVA, ILS for others), never agorot.
+        fin_ccy, _ = normalize_currency(info.get("financialCurrency") or price_ccy)
+        dividends: list[tuple[dt.date, float]] = []
+        if divs is not None and len(divs):
+            for ts, amount in divs.items():
+                v = _num(amount)
+                if v is not None and v > 0:
+                    day = ts.date() if hasattr(ts, "date") else dt.date.fromisoformat(str(ts)[:10])
+                    dividends.append((day, v * mult))  # TASE dividends come in agorot too
+        dividends.sort()
+        return Financials(
+            ticker=ticker,
+            financial_currency=fin_ccy,
+            price_currency=price_ccy,
+            annual=annual,
+            quarterly=quarterly,
+            dividends=dividends,
+            shares_outstanding=_total_shares(info),
+            held_pct_institutions=_num(info.get("heldPercentInstitutions")),
+            sector=info.get("sector"),
+            quote_type=info.get("quoteType"),
+            source=SOURCE,
+            fetched_at=utcnow(),
+        )
+
     # ----------------------------------------------------------- fundamentals
     def get_fundamentals(self, ticker: str) -> list[FundamentalValue]:
         t = self._ticker_factory(ticker)
@@ -199,7 +302,14 @@ class YahooProvider(PriceProvider):
             raise ProviderError(f"Yahoo fundamentals failed for {ticker}: {exc}. Try again later.") from exc
         now = utcnow()
         out: list[FundamentalValue] = []
+        price_ccy, _ = normalize_currency(info.get("currency"))
+        fin_ccy, _ = normalize_currency(info.get("financialCurrency"))
+        mixed = bool(price_ccy and fin_ccy and price_ccy != fin_ccy)
         for field in FUNDAMENTAL_FIELDS:
+            if mixed and field in PRICE_RATIO_FIELDS:
+                # Yahoo divides an ILS price by USD earnings here (TEVA.TA P/E 95 vs real ~29).
+                log.info("Skipping Yahoo %s for %s: price %s vs statements %s", field, ticker, price_ccy, fin_ccy)
+                continue
             v = _num(info.get(field))
             if v is not None and field in PERCENT_FIELDS:
                 v = v / 100
