@@ -10,8 +10,9 @@ from pydantic import BaseModel, Field
 
 from oivey.analysis.benchmark import BenchmarkComparison, compare
 from oivey.analysis.metrics import Metric, compute_metrics
+from oivey.analysis.red_flags import RedFlagReport, scan
 from oivey.analysis.snapshot import StockSnapshot, load_snapshot
-from oivey.data.providers.base import utcnow
+from oivey.data.providers.base import NewsItem, ProviderError, utcnow
 from oivey.data.service import MarketData
 from oivey.data.store import Store
 from oivey.strategies.base import CardResult, StrategyCard
@@ -35,9 +36,29 @@ class StockAnalysis(BaseModel):
     passes: list[str]
     cards: list[CardResult]
     benchmark: BenchmarkComparison | None
+    red_flags: RedFlagReport
     metrics: dict[str, Metric]
     notes: list[str] = Field(default_factory=list)
     disclaimer: str = DISCLAIMER
+
+    @property
+    def layer1_passed(self) -> bool:
+        return bool(self.passes)
+
+    @property
+    def layer2_passed(self) -> bool:
+        return self.red_flags.passed
+
+    @property
+    def eligible_for_pick(self) -> bool:
+        """A pick reaches the user only if BOTH layers pass."""
+        return self.layer1_passed and self.layer2_passed
+
+    def verdict(self) -> str:
+        l1 = "PASS" if self.layer1_passed else "FAIL (no strategy card passed)"
+        l2 = "PASS" if self.layer2_passed else "FAIL (high-severity red flag)"
+        both = "can be proposed as a pick" if self.eligible_for_pick else "NOT eligible as a pick"
+        return f"Layer 1 strategy match: {l1} | Layer 2 red flags: {l2} -> {both}"
 
     def to_markdown(self) -> str:
         lines = [f"# {self.ticker} - strategy check ({self.as_of})", ""]
@@ -46,6 +67,9 @@ class StockAnalysis(BaseModel):
         lines.append(f"**Overall: {self.overall_score:.0f}/100**" if self.overall_score is not None else "**Overall: n/a**")
         lines.append(self.overall_explanation)
         lines.append(f"Passes: {', '.join(self.passes) or 'none'}")
+        lines.append(f"**{self.verdict()}**")
+        lines += ["", self.red_flags.to_markdown()]
+        lines += ["", "_Crisis report card: coming in build step 5 (events)._"]
         if self.benchmark:
             b = self.benchmark
             lines += ["", f"## vs {b.benchmark} ({b.basis})", "| period | stock | index | difference |", "|---|---|---|---|"]
@@ -77,8 +101,14 @@ def overall(results: list[CardResult]) -> tuple[float | None, str]:
     )
 
 
-def analyze_snapshot(snap: StockSnapshot, cards: list[StrategyCard] | None = None) -> StockAnalysis:
+def analyze_snapshot(
+    snap: StockSnapshot,
+    cards: list[StrategyCard] | None = None,
+    news: list[NewsItem] | None = None,
+    news_note: str | None = None,
+) -> StockAnalysis:
     metrics = compute_metrics(snap)
+    flags = scan(snap, metrics, news, news_note)
     results = [card.score_fn(metrics) for card in (cards or ALL_CARDS)]
     score, why = overall(results)
     last = snap.bars[-1] if snap.bars else None
@@ -93,7 +123,7 @@ def analyze_snapshot(snap: StockSnapshot, cards: list[StrategyCard] | None = Non
         price_source=f"{last.source} close {last.date}, fetched {last.fetched_at:%Y-%m-%d %H:%M} UTC" if last else None,
         overall_score=score, overall_explanation=why,
         passes=[c.name for c in results if c.status == "pass"],
-        cards=results, benchmark=bench, metrics=metrics, notes=notes,
+        cards=results, benchmark=bench, red_flags=flags, metrics=metrics, notes=notes,
     )
 
 
@@ -128,9 +158,21 @@ def save_scores(store: Store, analysis: StockAnalysis) -> None:
         )
 
 
+def fetch_news(md: MarketData, ticker: str) -> tuple[list[NewsItem] | None, str | None]:
+    """(headlines, None) or (None, why not checked). News never blocks the analysis."""
+    if md.news_provider_for(ticker) is None:
+        why = "non-US ticker (Finnhub free tier is US only)" if "." in ticker else "no FINNHUB_API_KEY in .env"
+        return None, f"news ({why})"
+    try:
+        return md.get_company_news(ticker, days=7), None
+    except ProviderError as exc:
+        return None, f"news (Finnhub error: {exc})"
+
+
 def analyze_stock(md: MarketData, ticker: str, as_of: dt.date | None = None, save: bool = True) -> StockAnalysis:
     snap = load_snapshot(md, ticker, as_of)
-    result = analyze_snapshot(snap)
+    news, note = fetch_news(md, snap.ticker)
+    result = analyze_snapshot(snap, news=news, news_note=note)
     if save:
         sync_cards(md.store)
         save_scores(md.store, result)

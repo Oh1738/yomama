@@ -226,6 +226,22 @@ class MarketData:
         self.store.put_financials(fresh)
         return fresh
 
+    # ------------------------------------------------------------------ news
+    def news_provider_for(self, ticker: str) -> PriceProvider | None:
+        for p in self.quote_providers:
+            if hasattr(p, "get_company_news") and p.supports(ticker):
+                return p
+        return None
+
+    def get_company_news(self, ticker: str, days: int = 7, now: dt.datetime | None = None) -> list:
+        """Recent headlines, or [] when no provider covers this ticker (raises on provider errors)."""
+        ticker = normalize_ticker(ticker)
+        provider = self.news_provider_for(ticker)
+        if provider is None:
+            return []
+        today = (now or utcnow()).date()
+        return provider.get_company_news(ticker, today - dt.timedelta(days=days), today)
+
     # -------------------------------------------------------------------- fx
     def get_fx_rate(
         self, base: str, quote: str, on: dt.date | None = None, now: dt.datetime | None = None

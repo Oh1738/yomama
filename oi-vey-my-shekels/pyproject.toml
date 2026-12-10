@@ -9,6 +9,7 @@ dependencies = [
     "pydantic>=2.5",
     "python-dotenv>=1.0",
     "requests>=2.31",
+    "mcp>=2.3,<3",  # v2 SDK: FastMCP is now MCPServer
 ]
 
 [project.optional-dependencies]
@@ -17,6 +18,7 @@ dev = ["pytest>=8"]
 [project.scripts]
 oivey-fetch = "oivey.data.check:main"
 oivey-analyze = "oivey.strategies.cli:main"
+oivey-mcp = "oivey.mcp_server:main"
 
 [build-system]
 requires = ["setuptools>=68"]

@@ -82,6 +82,37 @@ CREATE TABLE IF NOT EXISTS picks (
     decided_at TEXT
 );
 
+-- Decision journal: every approve / reject / wait with the user's reason.
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pick_id INTEGER NOT NULL REFERENCES picks(id),
+    decision TEXT NOT NULL CHECK (decision IN ('approve', 'reject', 'wait')),
+    reason TEXT NOT NULL,
+    decided_at TEXT NOT NULL
+);
+
+-- Trades the user placed HIMSELF in his broker and then logged here. Source of truth for
+-- holdings (positions are derived from it, average-cost method).
+CREATE TABLE IF NOT EXISTS trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+    shares REAL NOT NULL CHECK (shares > 0),
+    price REAL NOT NULL CHECK (price > 0),
+    currency TEXT NOT NULL,
+    fees REAL NOT NULL DEFAULT 0,
+    traded_at TEXT NOT NULL,
+    note TEXT,
+    logged_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS watchlist (
+    ticker TEXT PRIMARY KEY,
+    note TEXT,
+    added_at TEXT NOT NULL
+);
+
+-- Kept from the brief's starting schema; holdings are derived from `trades` instead.
 CREATE TABLE IF NOT EXISTS positions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticker TEXT NOT NULL,
@@ -135,12 +166,25 @@ class Store:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         # timeout: the watcher and dashboard may hit the file at the same time.
-        self.conn = sqlite3.connect(self.path, timeout=30)
+        # check_same_thread=False: the MCP server runs tools in worker threads. Callers must
+        # serialize access (the server holds one lock around every data call).
+        self.conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a DB was first created (idempotent)."""
+        for table, col, decl in [
+            ("picks", "details_json", "TEXT"),
+            ("picks", "wait_until", "TEXT"),
+        ]:
+            cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         self.conn.close()

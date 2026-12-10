@@ -1,0 +1,255 @@
+"""oivey_mcp - Oi Vey My Shekels for Claude Desktop (stdio).
+
+Research + discipline only. NOT financial advice. There is NO tool that trades or moves money:
+the flow ends at a decision in the journal; the user places orders himself in his broker and
+logs them with oivey_log_trade.
+
+Run:  python -m oivey.mcp_server     (Claude Desktop starts it for you - see README)
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import threading
+from collections.abc import Callable
+from typing import Annotated, Literal, TypeVar
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from oivey.analysis.benchmark import compare
+from oivey.analysis.snapshot import benchmark_for
+from oivey.data.providers.base import ProviderError
+from oivey.data.service import MarketData, build_market_data, normalize_ticker
+from oivey.journal import JournalError, create_pick, decide, decision_history, list_picks, watch_add, watch_remove, watchlist
+from oivey.portfolio import log_trade, portfolio_view
+from oivey.strategies.analyze import DISCLAIMER, analyze_stock, sync_cards
+from oivey.strategies.cards import ALL_CARDS
+
+log = logging.getLogger("oivey_mcp")
+T = TypeVar("T")
+
+INSTRUCTIONS = (
+    "Oi Vey My Shekels: a personal investing RESEARCH and DISCIPLINE tool for one user in Israel. "
+    "Not financial advice. It never trades: there is no order tool. Always show the source and date "
+    "of numbers, compare against the index (TA-125 for .TA stocks, S&P 500 otherwise), and describe "
+    "events that line up with price moves as 'happened at the same time', never as the cause. "
+    "TASE tickers end in .TA and prices are in shekels (ILS)."
+)
+
+Ticker = Annotated[str, Field(min_length=1, max_length=20, description="Yahoo ticker, e.g. 'AAPL' or 'TEVA.TA' (TASE needs .TA)")]
+Fmt = Annotated[Literal["markdown", "json"], Field(description="'markdown' for people (default), 'json' for exact numbers")]
+
+READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
+READ_LOCAL = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+JOURNAL = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+
+
+class _State:
+    """Lazily built MarketData + one lock: SQLite and the caches are used from worker threads."""
+
+    def __init__(self, factory: Callable[[], MarketData]) -> None:
+        self._factory = factory
+        self._md: MarketData | None = None
+        self.lock = threading.RLock()
+
+    @property
+    def md(self) -> MarketData:
+        if self._md is None:
+            self._md = self._factory()
+            sync_cards(self._md.store)
+        return self._md
+
+    def run(self, fn: Callable[[MarketData], T]) -> T:
+        with self.lock:
+            try:
+                return fn(self.md)
+            except (ProviderError, JournalError, ValueError) as exc:
+                raise ToolError(str(exc)) from exc
+
+
+def create_server(factory: Callable[[], MarketData] = build_market_data) -> MCPServer:
+    state = _State(factory)
+    mcp = MCPServer("oivey_mcp", instructions=INSTRUCTIONS)
+
+    # ------------------------------------------------------------ read-only
+    @mcp.tool(name="oivey_get_quote", title="Get a delayed quote", annotations=READ)
+    def get_quote(ticker: Ticker) -> str:
+        """Latest price for a stock (free data, typically 15-20 min delayed). Returns price, currency,
+        change vs previous close, source and fetch time. TASE prices are in shekels. Not financial advice."""
+        q = state.run(lambda md: md.get_quote(ticker))
+        chg = f", {q.change_pct:+.2f}% vs prev close" if q.change_pct is not None else ""
+        when = f", exchange time {q.quote_time:%Y-%m-%d %H:%M} UTC" if q.quote_time else ""
+        return f"{q.ticker}: {q.price:.2f} {q.currency}{chg}. Source: {q.source}, fetched {q.fetched_at:%Y-%m-%d %H:%M} UTC{when}. Delayed data."
+
+    @mcp.tool(name="oivey_analyze_stock", title="Analyze and double-check a stock", annotations=READ)
+    def analyze(ticker: Ticker, response_format: Fmt = "markdown") -> str:
+        """Full check of one stock: Layer 1 (scores vs all 10 strategy cards, each rule with its number
+        and source, overall 0-100), Layer 2 (independent red-flag scan: debt, earnings, dilution, cash
+        flow, one-off profits, news), and performance vs the index over 1m-5y. Ends with whether it may
+        be proposed as a pick (both layers must pass). Takes ~5-20 s on first call (data is cached).
+        Saves the scores for tracking. Not financial advice."""
+        a = state.run(lambda md: analyze_stock(md, ticker))
+        if response_format == "json":
+            data = a.model_dump(mode="json", exclude={"red_flags": {"headlines"}})
+            data.update(layer1_passed=a.layer1_passed, layer2_passed=a.layer2_passed, eligible_for_pick=a.eligible_for_pick)
+            return json.dumps(data)
+        return a.to_markdown()
+
+    @mcp.tool(name="oivey_compare_vs_benchmark", title="Compare vs the index", annotations=READ)
+    def compare_vs_benchmark(ticker: Ticker) -> str:
+        """Stock vs just holding the index (TA-125 for .TA, S&P 500 otherwise) over 1m, 3m, 1y, 3y, 5y.
+        Price return on both sides, dividends excluded. Not financial advice."""
+        def go(md: MarketData) -> str:
+            t = normalize_ticker(ticker)
+            start = dt.date.today() - dt.timedelta(days=5 * 365 + 30)
+            bench = benchmark_for(t)
+            c = compare(t, md.get_history(t, start).bars, bench, md.get_history(bench, start).bars)
+            rows = [f"| {p.period} | {_pct(p.stock_return)} | {_pct(p.benchmark_return)} | {_pct(p.excess)} |" for p in c.periods]
+            won, known = c.beat_count()
+            return "\n".join([f"{t} vs {bench} ({c.basis}); beat the index in {won} of {known} periods",
+                              "| period | stock | index | difference |", "|---|---|---|---|", *rows, f"Source: {c.source}"])
+        return state.run(go)
+
+    @mcp.tool(name="oivey_list_strategies", title="List strategy cards", annotations=READ_LOCAL)
+    def list_strategies(response_format: Fmt = "markdown") -> str:
+        """The 10 strategy cards: idea, rules (core rules marked), evidence with links and strength,
+        when each fails, and how we adapted it. Use to explain WHY a stock passed or failed."""
+        if response_format == "json":
+            return json.dumps([c.model_dump(mode="json") for c in ALL_CARDS])
+        out = []
+        for c in ALL_CARDS:
+            out.append(f"## {c.name} [{c.evidence_strength} evidence] (id: {c.id})\n{c.core_idea}\nSource: {c.source_book}")
+            out += [f"- rule{' [core]' if r.required else ''}: {r.label}" for r in c.rules]
+            out += [f"- evidence: {e.claim} - {e.source} {e.url}" for e in c.evidence]
+            out.append(f"- fails when: {c.when_it_fails}")
+            out += [f"- adaptation: {a}" for a in c.adaptations]
+        return "\n".join(out)
+
+    @mcp.tool(name="oivey_list_picks", title="List picks", annotations=READ_LOCAL)
+    def picks(
+        status: Annotated[Literal["open", "pending", "waiting", "approved", "rejected", "all"],
+                          Field(description="'open' = pending + waiting (default)")] = "open",
+        response_format: Fmt = "markdown",
+    ) -> str:
+        """Picks in the journal as approval cards (score, why, red flags, suggested max size, cooling-off).
+        'open' shows the ones waiting for the user's decision."""
+        def go(md: MarketData) -> str:
+            ps = list_picks(md.store, status)
+            if response_format == "json":
+                return json.dumps([p.model_dump(mode="json") for p in ps])
+            return "\n\n".join(p.to_markdown() for p in ps) or f"No {status} picks. Analyze a stock, then oivey_create_pick."
+        return state.run(go)
+
+    @mcp.tool(name="oivey_portfolio", title="Portfolio view", annotations=READ)
+    def portfolio(response_format: Fmt = "markdown") -> str:
+        """Holdings from the user's logged trades: shares, average cost, last close, value in ILS, weight
+        vs the per-stock cap (default 8%), P/L, and return since first buy vs the index over the same dates."""
+        v = state.run(lambda md: portfolio_view(md, md.store))
+        return v.model_dump_json() if response_format == "json" else v.to_markdown()
+
+    # ----------------------------------------------------- journaling only
+    @mcp.tool(name="oivey_create_pick", title="Propose a stock for approval", annotations=JOURNAL)
+    def create_pick_tool(ticker: Ticker) -> str:
+        """Run the full analysis and, ONLY if both layers pass (a strategy card passes AND no high red
+        flag), add a PENDING pick to the journal for the user to approve/reject/wait. Returns the approval
+        card. Writes to the local journal only - it never buys anything. Not financial advice."""
+        def go(md: MarketData) -> str:
+            a = analyze_stock(md, ticker)
+            p, created = create_pick(md.store, a)
+            head = "New pick added to the journal." if created else "This stock already has an open pick:"
+            return f"{head}\n\n{p.to_markdown()}\n\n_{DISCLAIMER}_"
+        return state.run(go)
+
+    @mcp.tool(name="oivey_log_decision", title="Approve / reject / wait on a pick", annotations=JOURNAL)
+    def log_decision(
+        pick_id: Annotated[int, Field(ge=1, description="Pick number from oivey_list_picks")],
+        decision: Annotated[Literal["approve", "reject", "wait"], Field(description="'wait' = 24h cooling-off")],
+        reason: Annotated[str, Field(min_length=3, max_length=1000, description="The user's own reason, in their words")],
+    ) -> str:
+        """Record the USER's decision on a pick with their reason (decision journal). Only call this when
+        the user has explicitly told you their decision - never decide for them. 'approve' does NOT buy:
+        the user places the order in his broker and then logs it with oivey_log_trade."""
+        def go(md: MarketData) -> str:
+            p = decide(md.store, pick_id, decision, reason)
+            hist = decision_history(md.store, pick_id)
+            tail = {
+                "approve": "Approved in the journal. Nothing was bought. If you buy in your broker, log it with oivey_log_trade.",
+                "reject": "Rejected and journaled. The scoreboard will track how it does anyway - to test your gut.",
+                "wait": "Cooling off for 24h. Look at it again tomorrow.",
+            }[decision]
+            return f"{p.to_markdown()}\n\nDecision history: {len(hist)} entr{'y' if len(hist) == 1 else 'ies'}. {tail}"
+        return state.run(go)
+
+    @mcp.tool(name="oivey_log_trade", title="Log a trade you made in your broker", annotations=JOURNAL)
+    def log_trade_tool(
+        ticker: Ticker,
+        side: Annotated[Literal["buy", "sell"], Field(description="What the user did in his broker")],
+        shares: Annotated[float, Field(gt=0, description="Number of shares")],
+        price: Annotated[float, Field(gt=0, description="Price per share in the main currency: ILS for .TA (NOT agorot), USD for US")],
+        fees: Annotated[float, Field(ge=0, description="Broker fees paid, same currency")] = 0.0,
+        traded_on: Annotated[str | None, Field(description="Trade date YYYY-MM-DD; default today")] = None,
+        note: Annotated[str | None, Field(max_length=500)] = None,
+    ) -> str:
+        """Record a trade the USER ALREADY PLACED himself in his broker ('bought 10 TEVA.TA at 126.5').
+        This only writes to the local log; it does not trade. Rejects TASE prices that look like agorot."""
+        def go(md: MarketData) -> str:
+            t = normalize_ticker(ticker)
+            when = None
+            if traded_on:
+                try:
+                    when = dt.datetime.combine(dt.date.fromisoformat(traded_on), dt.time(12), tzinfo=dt.timezone.utc)
+                except ValueError:
+                    raise ToolError("traded_on must look like 2026-12-10.") from None
+            last = None
+            try:
+                bars = md.get_history(t, dt.date.today() - dt.timedelta(days=10)).bars
+                last = bars[-1].close if bars else None
+            except ProviderError:
+                pass  # logging must work offline; the agorot check just gets skipped
+            tid = log_trade(md.store, t, side, shares, price, fees=fees, traded_at=when, note=note, last_close=last)
+            return f"Logged trade #{tid}: {side} {shares:g} {t} at {price:g} (fees {fees:g}). Nothing was traded by the app.\n\n" + \
+                portfolio_view(md, md.store).to_markdown()
+        return state.run(go)
+
+    @mcp.tool(name="oivey_watchlist", title="Watchlist", annotations=JOURNAL)
+    def watchlist_tool(
+        action: Annotated[Literal["list", "add", "remove"], Field(description="'list' (default) changes nothing")] = "list",
+        ticker: Annotated[str | None, Field(max_length=20, description="Needed for add/remove")] = None,
+        note: Annotated[str | None, Field(max_length=300, description="Why you're watching it")] = None,
+    ) -> str:
+        """Show, add to, or remove from the watchlist the background watcher will monitor."""
+        def go(md: MarketData) -> str:
+            if action != "list":
+                if not ticker:
+                    raise ToolError(f"Give a ticker to {action}.")
+                t = normalize_ticker(ticker)
+                if action == "add":
+                    msg = f"Added {t}." if watch_add(md.store, t, note) else f"{t} was already on the watchlist."
+                else:
+                    msg = f"Removed {t}." if watch_remove(md.store, t) else f"{t} wasn't on the watchlist."
+            else:
+                msg = ""
+            rows = watchlist(md.store)
+            body = "\n".join(f"- {r['ticker']}" + (f": {r['note']}" if r["note"] else "") for r in rows) or "(empty)"
+            return f"{msg}\nWatchlist:\n{body}".strip()
+        return state.run(go)
+
+    return mcp
+
+
+def _pct(v: float | None) -> str:
+    return "n/a" if v is None else f"{v * 100:+.1f}%"
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")  # stderr
+    create_server().run()
+
+
+if __name__ == "__main__":
+    main()

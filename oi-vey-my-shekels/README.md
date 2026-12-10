@@ -56,6 +56,56 @@ Data honesty notes:
 - Free Yahoo statements cover ~4 years, so "10-year" rules are checked over what's available.
 - Benchmark comparison is price return on both sides (no TA-125 total-return series on Yahoo).
 
+## Step 3 — use it from Claude Desktop (MCP server)
+
+The server is `oivey_mcp` (stdio). Claude Desktop starts it for you.
+
+1. Find the full path of your venv's Python (in the project folder, venv activated):
+   ```powershell
+   python -c "import sys; print(sys.executable)"
+   ```
+   e.g. `C:\Users\you\oi-vey-my-shekels\.venv\Scripts\python.exe`
+2. Claude Desktop → **Settings → Developer → Edit Config**. That opens `claude_desktop_config.json`
+   (usually `%APPDATA%\Claude\claude_desktop_config.json`). Add:
+   ```json
+   {
+     "mcpServers": {
+       "oivey": {
+         "command": "C:\\Users\\you\\oi-vey-my-shekels\\.venv\\Scripts\\python.exe",
+         "args": ["-m", "oivey.mcp_server"]
+       }
+     }
+   }
+   ```
+   (Double backslashes inside JSON. Keep any `mcpServers` entries you already have.)
+3. Fully quit Claude Desktop (tray icon → Quit) and reopen. The tools appear under the
+   tools/connectors icon. `.env` and `data/oivey.db` are found automatically from the project
+   folder; set `"env": {"OIVEY_DB_PATH": "..."}` in the config only if you want the DB elsewhere.
+4. Try: *"Analyze TEVA.TA and double-check it"*, *"Propose KO as a pick"*,
+   *"I bought 10 TEVA.TA at 126.6 with 5 shekel fees"*, *"Show my portfolio"*.
+
+Tools (all names start with `oivey_`):
+
+| tool | what it does | writes? |
+|---|---|---|
+| `oivey_get_quote` | delayed price + source/time | no |
+| `oivey_analyze_stock` | 10 cards + red flags + vs index; says if it may be a pick | saves score history only |
+| `oivey_compare_vs_benchmark` | 1m–5y vs TA-125 / S&P 500 | no |
+| `oivey_list_strategies` | cards, rules, evidence links, when they fail | no |
+| `oivey_list_picks` | approval cards (open/approved/rejected/...) | no |
+| `oivey_portfolio` | holdings from your logged trades, ILS value, weight vs cap, vs index | no |
+| `oivey_create_pick` | adds a PENDING pick only if both layers pass | journal |
+| `oivey_log_decision` | your approve / reject / wait-24h + reason | journal |
+| `oivey_log_trade` | a trade YOU already placed in your broker (rejects agorot typos) | journal |
+| `oivey_watchlist` | list / add / remove | journal |
+
+There is **no** tool that places an order. "Approve" only writes to your journal.
+Coming later: explain a price move (step 5), money-health status (step 6).
+
+Logs go to Claude Desktop's MCP log (`%APPDATA%\Claude\logs\mcp-server-oivey.log`) if something
+goes wrong. Debug outside Claude with the MCP Inspector: `npx @modelcontextprotocol/inspector`
+then command = your venv python, args = `-m oivey.mcp_server`.
+
 ## Tests (offline)
 
 ```powershell
