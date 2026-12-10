@@ -9,12 +9,14 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
+import re
 from collections.abc import Callable
 from typing import Any
 
 from oivey.data.providers.base import (
     Financials,
     FundamentalValue,
+    NewsItem,
     NoDataError,
     PriceBar,
     PriceProvider,
@@ -134,6 +136,29 @@ def _guess_currency(ticker: str) -> str | None:
     return None
 
 
+# Words too generic to tell one company's news from another's.
+NAME_STOPWORDS = frozenset(
+    "the and of for inc corp corporation company co ltd limited plc group holding holdings "
+    "industries industry systems bank israel israeli international technologies technology "
+    "pharmaceutical pharmaceuticals class ordinary shares sa nv ag se".split()
+)
+
+
+def _name_keywords(ticker: str, info: dict) -> set[str]:
+    """Distinctive words that a story about this company should mention (lowercase)."""
+    words = {ticker.split(".")[0].lower()}
+    for key in ("shortName", "longName"):
+        name = info.get(key)
+        if isinstance(name, str):
+            words.update(w for w in re.split(r"[^a-z0-9]+", name.lower()) if len(w) >= 3)
+    return {w for w in words if w and w not in NAME_STOPWORDS}
+
+
+def _mentions(text: str, keywords: set[str]) -> bool:
+    low = text.lower()
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in keywords)
+
+
 class YahooProvider(PriceProvider):
     name = SOURCE
 
@@ -171,8 +196,9 @@ class YahooProvider(PriceProvider):
             if (end - start).days >= 7:
                 raise NoDataError(
                     f"Yahoo returned no prices for {ticker} between {start} and {end}. "
-                    "Check the ticker spelling (TASE stocks need '.TA', e.g. TEVA.TA) "
-                    "or whether it is delisted."
+                    "Check the ticker spelling (TASE stocks need '.TA', e.g. TEVA.TA), whether it "
+                    "is delisted, or whether Yahoo is reachable (yfinance reports a dropped "
+                    "connection the same way - try a known ticker like AAPL)."
                 )
             return []  # short range over a weekend/holiday is legitimately empty
 
@@ -235,7 +261,8 @@ class YahooProvider(PriceProvider):
                 f"Yahoo quote failed for {ticker}: {exc}. Check the ticker or try again later."
             ) from exc
         if price is None:
-            raise NoDataError(f"Yahoo has no current price for {ticker}. Check the ticker spelling.")
+            raise NoDataError(f"Yahoo has no current price for {ticker}. Check the ticker spelling, or "
+                "whether Yahoo is reachable (try a known ticker like AAPL).")
         currency, mult = normalize_currency(raw_currency)
         prev_main = prev * mult if prev is not None else None
         change = ((price - prev) / prev * 100) if prev else None
@@ -318,3 +345,53 @@ class YahooProvider(PriceProvider):
         if not out:
             raise NoDataError(f"Yahoo has no fundamentals for {ticker}.")
         return out
+
+    # ------------------------------------------------------------------- news
+    def get_company_news(self, ticker: str, start: dt.date, end: dt.date) -> list[NewsItem]:
+        """Recent stories Yahoo tags with this ticker - works for TASE (.TA) too.
+
+        Yahoo's tagging is loose (a Hapoalim tag on a Miami condo-loan story, a NICE tag
+        on an article about another company), so we keep a story only if the company's
+        name or symbol shows up in its title or summary. Stories are in English.
+        """
+        t = self._ticker_factory(ticker)
+        try:
+            raw = t.news or []
+        except Exception as exc:  # yfinance raises many types for network trouble
+            raise ProviderError(f"Yahoo news failed for {ticker}: {exc}") from exc
+        try:
+            keywords = _name_keywords(ticker, t.info or {})
+        except Exception:  # name lookup is only for filtering; symbol alone still works
+            keywords = _name_keywords(ticker, {})
+        now = utcnow()
+        items: list[NewsItem] = []
+        for row in raw:
+            c = row.get("content", row) if isinstance(row, dict) else None
+            if not isinstance(c, dict) or not c.get("title") or not c.get("pubDate"):
+                continue
+            try:
+                published = dt.datetime.fromisoformat(str(c["pubDate"]).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=dt.timezone.utc)
+            if not start <= published.astimezone(dt.timezone.utc).date() <= end:
+                continue
+            summary = c.get("summary") or c.get("description") or None
+            if keywords and not _mentions(f"{c['title']} {summary or ''}", keywords):
+                continue
+            provider = c.get("provider")
+            link = c.get("canonicalUrl") or c.get("clickThroughUrl")
+            items.append(
+                NewsItem(
+                    ticker=ticker,
+                    headline=c["title"],
+                    summary=summary,
+                    url=link.get("url") if isinstance(link, dict) else None,
+                    published_at=published,
+                    news_source=provider.get("displayName") if isinstance(provider, dict) else None,
+                    source=SOURCE,
+                    fetched_at=now,
+                )
+            )
+        return items

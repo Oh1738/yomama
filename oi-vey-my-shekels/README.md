@@ -115,5 +115,10 @@ pytest
 ## Data notes
 - Yahoo (yfinance): free, unofficial, ~15–20 min delayed, can break → `pip install -U yfinance`.
 - Finnhub free key: US quotes + news only; history is premium so it stays on Yahoo.
+- News for the red-flag check: US stocks use Finnhub when you have a key, and everything
+  else (all `.TA` stocks, or US without a key) uses Yahoo's news. If one source fails the
+  next is tried. Yahoo tags stories loosely, so a story is kept only if the company's name
+  or symbol is in its title/summary. Stories are in English (Globes, Benzinga, Simply Wall
+  St...), Hebrew-only outlets and Maya filings aren't covered yet.
 - Cached history auto-refreshes if Yahoo re-adjusts past prices (splits/dividends).
 - All stored fundamentals ratios are fractions (0.05 = 5%), including dividend yield and debt/equity.

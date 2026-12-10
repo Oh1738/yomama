@@ -161,12 +161,11 @@ def save_scores(store: Store, analysis: StockAnalysis) -> None:
 def fetch_news(md: MarketData, ticker: str) -> tuple[list[NewsItem] | None, str | None]:
     """(headlines, None) or (None, why not checked). News never blocks the analysis."""
     if md.news_provider_for(ticker) is None:
-        why = "non-US ticker (Finnhub free tier is US only)" if "." in ticker else "no FINNHUB_API_KEY in .env"
-        return None, f"news ({why})"
+        return None, "news (no news source covers this ticker)"
     try:
         return md.get_company_news(ticker, days=7), None
     except ProviderError as exc:
-        return None, f"news (Finnhub error: {exc})"
+        return None, f"news (every news source failed: {exc})"
 
 
 def analyze_stock(md: MarketData, ticker: str, as_of: dt.date | None = None, save: bool = True) -> StockAnalysis:

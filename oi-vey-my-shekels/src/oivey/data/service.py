@@ -227,20 +227,31 @@ class MarketData:
         return fresh
 
     # ------------------------------------------------------------------ news
+    def news_providers_for(self, ticker: str) -> list[PriceProvider]:
+        """News sources for this ticker, best first (Finnhub for US when keyed, then Yahoo)."""
+        return [p for p in self.quote_providers if hasattr(p, "get_company_news") and p.supports(ticker)]
+
     def news_provider_for(self, ticker: str) -> PriceProvider | None:
-        for p in self.quote_providers:
-            if hasattr(p, "get_company_news") and p.supports(ticker):
-                return p
-        return None
+        found = self.news_providers_for(ticker)
+        return found[0] if found else None
 
     def get_company_news(self, ticker: str, days: int = 7, now: dt.datetime | None = None) -> list:
-        """Recent headlines, or [] when no provider covers this ticker (raises on provider errors)."""
+        """Recent headlines from the first source that answers; [] if none covers the ticker.
+
+        Raises the last ProviderError only if every source failed.
+        """
         ticker = normalize_ticker(ticker)
-        provider = self.news_provider_for(ticker)
-        if provider is None:
-            return []
         today = (now or utcnow()).date()
-        return provider.get_company_news(ticker, today - dt.timedelta(days=days), today)
+        last_error: ProviderError | None = None
+        for provider in self.news_providers_for(ticker):
+            try:
+                return provider.get_company_news(ticker, today - dt.timedelta(days=days), today)
+            except ProviderError as exc:
+                log.warning("news from %s failed for %s: %s", provider.name, ticker, exc)
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        return []
 
     # -------------------------------------------------------------------- fx
     def get_fx_rate(

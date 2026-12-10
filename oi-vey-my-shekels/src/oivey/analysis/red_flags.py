@@ -48,6 +48,8 @@ class RedFlagReport(BaseModel):
         lines.append(f"Checked: {', '.join(self.checked) or 'nothing'}")
         if self.not_checked:
             lines.append("Not checked: " + "; ".join(self.not_checked))
+        if "news headlines" in self.checked and not self.headlines:
+            lines.append("News: no stories about this company in the last 7 days.")
         if self.headlines:
             lines.append("Recent headlines (read them yourself - matching dates are overlap, not cause):")
             lines += [f"- {h.published_at:%Y-%m-%d} {h.headline} ({h.news_source or h.source})" for h in self.headlines[:8]]
